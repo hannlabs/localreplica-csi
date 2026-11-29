@@ -121,7 +121,10 @@ try:
  passed('PVC dynamically provisioned, NBD ext4 staged and published; Pod wrote and verified data')
  command('volume=$(k3s kubectl -n localreplica-system get localreplicavolumes -o jsonpath="{.items[0].metadata.name}")\nif k3s kubectl -n localreplica-system patch localreplicavolumes "$volume" --type=merge -p \'{"spec":{"node_id":"other-node"}}\'; then exit 1; fi')
  passed('CRD admission rejects unsafe node placement changes')
- command('k3s kubectl -n localreplica-system rollout restart deployment/localreplica-controller\nk3s kubectl -n localreplica-system rollout status deployment/localreplica-controller --timeout=600s\nk3s kubectl exec writer -- sha256sum -c /data/hash',700)
+ # The isolated single-node K3s guest has no CNI. Its kubelet can leave the old
+ # host-networked controller pod stuck in Terminating during a Deployment
+ # rollout, so delete that pod explicitly and let the Deployment recreate it.
+ command('k3s kubectl -n localreplica-system delete pod -l app=localreplica-controller --grace-period=0 --force --wait=true\nk3s kubectl -n localreplica-system rollout status deployment/localreplica-controller --timeout=180s\nk3s kubectl exec writer -- sha256sum -c /data/hash',300)
  passed('controller restarted without interrupting mounted volume data')
 
  if a.mounted_restart:
