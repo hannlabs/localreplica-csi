@@ -29,12 +29,21 @@ if a.controller_node:
 if a.token_file:shutil.copyfile(a.token_file,assets/'join-token')
 (assets/'install.json').write_text(json.dumps({'apiVersion':'v1','kind':'List','items':items}))
 mods=out/'extras';mods.mkdir()
-module_files={f.name.removesuffix('.zst').removesuffix('.ko').replace('-','_'):f for f in pkg.glob('lib/modules/*/kernel/**/*.ko.zst')}
+module_files={f.name.removesuffix('.zst').removesuffix('.xz').removesuffix('.gz').removesuffix('.ko').replace('-','_'):f for f in pkg.glob('lib/modules/*/kernel/**/*.ko*')}
 ordered=[];cache={}
 def module(name):
  name=name.replace('-','_')
  if name in ordered or name not in module_files:return
- raw=subprocess.check_output(['zstd','-dc',str(module_files[name])]);cache[name]=raw
+ path=module_files[name]
+ if path.suffix=='.zst':raw=subprocess.check_output(['zstd','-dc',str(path)])
+ elif path.suffix=='.xz':
+  import lzma
+  raw=lzma.decompress(path.read_bytes())
+ elif path.suffix=='.gz':
+  import gzip
+  raw=gzip.decompress(path.read_bytes())
+ else:raw=path.read_bytes()
+ cache[name]=raw
  entries=[v for v in raw.split(b'\0') if v.startswith(b'depends=')]
  for entry in entries:
   for dep in entry[8:].decode().split(','):

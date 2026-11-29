@@ -22,13 +22,20 @@ cp(a.init or Path(__file__).with_name('guest-init.sh'),'/init')
 if a.extras:
  for f in a.extras.iterdir():
   if f.is_file(): cp(f,'/etc/'+f.name)
+def module_bytes(path):
+ if path.suffix=='.zst':return subprocess.check_output(['zstd','-dc',str(path)])
+ if path.suffix=='.xz':
+  import lzma
+  return lzma.decompress(path.read_bytes())
+ if path.suffix=='.gz':return gzip.decompress(path.read_bytes())
+ return path.read_bytes()
 if a.network:
- net=next(a.packages.glob('lib/modules/*/kernel/drivers/net/ethernet/intel/e1000/e1000.ko.zst'))
- (root/'e1000.ko').write_bytes(subprocess.check_output(['zstd','-dc',str(net)]))
- rng=next(a.packages.glob('lib/modules/*/kernel/drivers/char/hw_random/virtio-rng.ko.zst'))
- (root/'virtio-rng.ko').write_bytes(subprocess.check_output(['zstd','-dc',str(rng)]))
-module=next(a.packages.glob('lib/modules/*/kernel/drivers/block/nbd.ko.zst'))
-(root/'nbd.ko').write_bytes(subprocess.check_output(['zstd','-dc',str(module)]))
+ net=next(a.packages.glob('lib/modules/*/kernel/drivers/net/ethernet/intel/e1000/e1000.ko*'))
+ (root/'e1000.ko').write_bytes(module_bytes(net))
+ rng=next(a.packages.glob('lib/modules/*/kernel/drivers/char/hw_random/virtio-rng.ko*'))
+ (root/'virtio-rng.ko').write_bytes(module_bytes(rng))
+module=next(a.packages.glob('lib/modules/*/kernel/drivers/block/nbd.ko*'))
+(root/'nbd.ko').write_bytes(module_bytes(module))
 # Kernel mounts devtmpfs after init starts; console must exist before that.
 with gzip.open(a.output,'wb',compresslevel=1) as out:
  def entry(name,mode,data=b'',major=0,minor=0):

@@ -1,0 +1,149 @@
+name: CI
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [master]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler pkg-config libssl-dev libdbus-1-dev
+      - name: Rust toolchain
+        run: rustup toolchain install 1.94.0 --profile minimal --component rustfmt --component clippy && rustup default 1.94.0
+      - name: Prepare patched crate
+        run: |
+          cargo install patch-crate --version 0.1.13 --locked
+          cargo patch-crate
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: python3 tools/check-docs.py
+      - name: Prometheus rule scenarios
+        run: |
+          docker run --rm --entrypoint promtool -v "$PWD/deploy/monitoring:/rules:ro" prom/prometheus:v3.8.0 check rules /rules/alerts.yaml
+          docker run --rm --entrypoint promtool -v "$PWD/deploy/monitoring:/rules:ro" prom/prometheus:v3.8.0 test rules /rules/alerts.test.yaml
+  e2e:
+    name: e2e (${{ matrix.suite }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [single, recovery, faults]
+    env:
+      K3S_VERSION: v1.32.5+k3s1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler pkg-config libssl-dev libdbus-1-dev
+      - name: Rust toolchain
+        run: rustup toolchain install 1.94.0 --profile minimal && rustup default 1.94.0
+      - name: Build same binary used by local tests
+        run: |
+          cargo install patch-crate --version 0.1.13 --locked
+          cargo patch-crate
+          cargo build --release --locked
+      - name: Prepare portable guest environment
+        run: bash tools/ci/prepare-vm.sh "$RUNNER_TEMP/vm-assets"
+      - name: Prepare offline K3s and images
+        if: matrix.suite != 'faults'
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/vm-assets"
+          url="https://github.com/k3s-io/k3s/releases/download/$K3S_VERSION"
+          curl --fail --location --retry 3 "$url/k3s" -o "$assets/k3s"
+          curl --fail --location --retry 3 "$url/sha256sum-amd64.txt" -o "$assets/sha256sum-amd64.txt"
+          (cd "$assets" && grep -E '  (\./)?k3s$' sha256sum-amd64.txt | sha256sum -c -)
+          chmod +x "$assets/k3s"
+          python3 tools/k8s-e2e/build-image.py --binary target/release/localreplica-csi --busybox /usr/bin/busybox --output "$RUNNER_TEMP/e2e-image"
+          docker pull registry.k8s.io/sig-storage/csi-provisioner:v5.2.0
+          docker pull registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0
+          docker pull registry.k8s.io/pause:3.10
+          docker save -o "$assets/images.tar" localreplica-csi:e2e registry.k8s.io/sig-storage/csi-provisioner:v5.2.0 registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0 registry.k8s.io/pause:3.10
+      - name: Run existing isolated VM acceptance suite
+        run: bash tools/ci/run-e2e.sh '${{ matrix.suite }}' "$RUNNER_TEMP/vm-assets" "$RUNNER_TEMP/e2e-results"
+      - name: Collect only reports and serial logs
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/e2e-artifacts"
+          if [ -d "$RUNNER_TEMP/e2e-results" ]; then
+            cd "$RUNNER_TEMP/e2e-results"
+            find . -type f \( -name 'report.json' -o -name '*.log' -o -name 'commands.jsonl' \) -exec cp --parents '{}' "$RUNNER_TEMP/e2e-artifacts/" \;
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-${{ matrix.suite }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e2e-artifacts/
+          retention-days: 7
+          if-no-files-found: warn
+  required:
+    name: PR required checks
+    runs-on: ubuntu-24.04
+    if: always()
+    needs: [checks, e2e]
+    steps:
+      - name: Require every suite
+        env:
+          CHECKS: ${{ needs.checks.result }}
+          E2E: ${{ needs.e2e.result }}
+        run: test "$CHECKS" = success && test "$E2E" = success
+  publish:
+    name: Publish GHCR image
+    needs: [required]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Image tags
+        id: image
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          image="ghcr.io/${REPOSITORY,,}"
+          if [ "$REF_TYPE" = tag ]; then
+            [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]] || { echo 'Expected vMAJOR.MINOR.PATCH tag'; exit 1; }
+            printf 'tags<<TAGS\n%s:%s\n%s:latest\nTAGS\n' "$image" "$REF_NAME" "$image" >> "$GITHUB_OUTPUT"
+          else
+            printf 'tags=%s:master\n' "$image" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.image.outputs.tags }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}

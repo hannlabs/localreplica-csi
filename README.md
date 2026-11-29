@@ -72,6 +72,12 @@ Regression tests cover volume commit recovery, replication, the NBD protocol, sp
 
 Prometheus metrics, optional scrape configuration and alert rules, and a Grafana dashboard are provided. The full failure matrix, long-running tests, key rotation, and upgrade migration remain unfinished. Synchronous replication, RWX, S3, online expansion, and automatic infrastructure fencing are not provided. [Roadmap](docs/roadmap_zh.md)
 
+## GitHub Actions and image publishing
+
+Pull requests and merge queue entries run Rust, documentation, and Prometheus checks, plus the existing VM-based single-node CSI, two-node recovery, and low-level fault E2E suites. A required-check gate passes only when every suite succeeds. GitHub runners use QEMU TCG and do not require KVM; because the runner host kernel differs from local systems, the tests boot a guest kernel and modules obtained from Ubuntu packages.
+
+Pushes to `master` publish `ghcr.io/<owner>/localreplica-csi:master`. A `vMAJOR.MINOR.PATCH` tag publishes both the matching version tag and `latest`, after the same E2E gate. Reports and serial logs are retained as seven-day Actions artifacts. See the [CI guide](docs/testing/ci_zh.md).
+
 ## License
 
 LocalReplica is licensed under [Apache-2.0](LICENSE). See [dependency notes](docs/dependencies_zh.md) for third-party dependencies and local backend patches.

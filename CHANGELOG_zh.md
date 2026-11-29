@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 新增 GitHub Actions CI：PR/merge queue 运行 Rust、文档、规则和三类隔离 VM E2E；master 发布 `master` 镜像，SemVer tag 发布版本与 `latest`。
+
+
+
 - qcow2-rs 改为固定官方 0.1.6 依赖，通过 patch-crate 0.1.13 应用本地补丁；构建前生成源码，不再维护完整 vendor 副本。
 
 LocalReplica CSI 尚未发布，当前只维护一套接口、配置和数据格式。

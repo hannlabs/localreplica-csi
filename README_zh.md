@@ -70,6 +70,18 @@ docs/             使用、设计、参考与验收证据索引
 
 已提供 Prometheus metrics、可选抓取与告警规则和 Grafana 仪表盘；完整故障矩阵、长稳、密钥轮换与升级迁移仍待完成；同步复制、RWX、S3、在线扩容和自动基础设施 fencing 尚未提供。[路线图](docs/roadmap_zh.md)
 
+## GitHub Actions 与镜像发布
+
+Pull Request 与 merge queue 会运行 Rust/文档/Prometheus 检查，以及复用仓库 VM 脚本的单节点 CSI、双节点恢复和底层故障 E2E；全部通过后 PR 必需检查才通过。GitHub runner 使用 QEMU TCG，不要求 KVM；由于 runner 的宿主内核与本地不同，脚本会在 guest 中启动从 Ubuntu 包源取得的内核和模块。
+
+推送 `master` 会发布 `ghcr.io/<owner>/localreplica-csi:master`；推送 `vMAJOR.MINOR.PATCH` 会发布版本 tag 和 `latest`。发布前同样运行全部 E2E。报告和串口日志以 7 天 Actions artifact 保存。详见 [CI 指南](docs/testing/ci_zh.md)。
+
 ## 许可证
 
 LocalReplica 使用 [Apache-2.0](LICENSE)。第三方依赖及本地后端补丁见 [依赖说明](docs/dependencies_zh.md)。
+
+## GitHub Actions 与镜像
+
+`.github/workflows/ci.yml` 在 Pull Request 和 merge queue 中运行 Rust、文档、Prometheus 规则测试，以及隔离 VM 的单节点 CSI、双节点恢复和底层故障验收。PR 必需检查汇总要求所有工作通过。
+
+推送 `master` 时发布 `ghcr.io/<owner>/localreplica-csi:master`；推送 `vMAJOR.MINOR.PATCH` 版本 tag 时发布对应 tag 和 `latest`。发布前同样要求 CI 与全部 E2E 通过。镜像限 `linux/amd64`；CI 使用 QEMU TCG，不依赖 KVM。报告和串口日志作为短期 Actions artifact 保存。更详细的 workflow 说明见 [CI 指南](docs/testing/ci_zh.md)。

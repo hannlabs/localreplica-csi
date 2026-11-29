@@ -2,6 +2,8 @@
 
 Rust 回归验证逻辑、提交故障及用户态协议；VM 验收验证真实 Linux NBD、ext4、Kubernetes 和故障恢复。两类证据不能互相替代。
 
+CI 工作流、分支保护门禁和镜像发布见 [GitHub Actions CI](ci_zh.md)。CI 尽量复用下方 VM 工具，runner 适配与内核差异单独处理。
+
 ## 常规检查
 
 ```sh
