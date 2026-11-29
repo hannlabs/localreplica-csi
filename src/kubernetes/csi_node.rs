@@ -1,0 +1,145 @@
+use super::driver::Driver;
+use crate::csi::*;
+use tonic::{Request, Response, Status};
+
+#[tonic::async_trait]
+impl node_server::Node for Driver {
+    async fn node_stage_volume(
+        &self,
+        request: Request<NodeStageVolumeRequest>,
+    ) -> Result<Response<NodeStageVolumeResponse>, Status> {
+        let r = request.into_inner();
+        crate::driver::capability(
+            r.volume_capability
+                .as_ref()
+                .ok_or_else(|| Status::invalid_argument("missing capability"))?,
+        )?;
+        if !crate::cluster::valid_id(&r.volume_id) {
+            return Err(Status::invalid_argument("invalid volume id"));
+        }
+        let v = self
+            .volumes
+            .get(&r.volume_id)
+            .await
+            .map_err(crate::driver::internal)?;
+        if v.spec.retired_by.is_some() {
+            return Err(Status::failed_precondition(
+                "retired volume cannot be staged",
+            ));
+        }
+        if v.spec.node_id != self.node || v.spec.delete_requested {
+            return Err(Status::failed_precondition("wrong node or deleting volume"));
+        }
+        self.validate_recovery(&v).await?;
+        let id = r.volume_id.clone();
+        self.local(move |a| {
+            if let Some(recovery) = v.spec.recovery.as_ref() {
+                a.prepare_recovery(&id, v.spec.size_bytes, recovery)
+                    .map_err(|e| e.to_string())?;
+            }
+
+            a.stage(&id, v.spec.size_bytes, &r.staging_target_path)
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+        self.volumes.patch_status(&r.volume_id,&kube::api::PatchParams::default(),&kube::api::Patch::Merge(serde_json::json!({"status":{"phase":"Staged","reason":"","observed_node":self.node}}))).await.map_err(crate::driver::internal)?;
+        crate::driver::response(NodeStageVolumeResponse {})
+    }
+    async fn node_unstage_volume(
+        &self,
+        request: Request<NodeUnstageVolumeRequest>,
+    ) -> Result<Response<NodeUnstageVolumeResponse>, Status> {
+        let r = request.into_inner();
+        if !crate::cluster::valid_id(&r.volume_id) {
+            return Err(Status::invalid_argument("invalid volume id"));
+        }
+        self.local(move |a| {
+            a.unstage(&r.volume_id, &r.staging_target_path)
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+        crate::driver::response(NodeUnstageVolumeResponse {})
+    }
+    async fn node_publish_volume(
+        &self,
+        request: Request<NodePublishVolumeRequest>,
+    ) -> Result<Response<NodePublishVolumeResponse>, Status> {
+        let r = request.into_inner();
+        crate::driver::capability(
+            r.volume_capability
+                .as_ref()
+                .ok_or_else(|| Status::invalid_argument("missing capability"))?,
+        )?;
+        self.local(move |a| {
+            a.publish(
+                &r.volume_id,
+                &r.staging_target_path,
+                &r.target_path,
+                r.readonly,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await?;
+        crate::driver::response(NodePublishVolumeResponse {})
+    }
+    async fn node_unpublish_volume(
+        &self,
+        request: Request<NodeUnpublishVolumeRequest>,
+    ) -> Result<Response<NodeUnpublishVolumeResponse>, Status> {
+        let r = request.into_inner();
+        if !crate::cluster::valid_id(&r.volume_id) {
+            return Err(Status::invalid_argument("invalid volume id"));
+        }
+        self.local(move |a| {
+            a.unpublish(&r.volume_id, &r.target_path)
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+        crate::driver::response(NodeUnpublishVolumeResponse {})
+    }
+    async fn node_get_volume_stats(
+        &self,
+        _request: Request<NodeGetVolumeStatsRequest>,
+    ) -> Result<Response<NodeGetVolumeStatsResponse>, Status> {
+        Err(Status::unimplemented("capability not supported"))
+    }
+    async fn node_expand_volume(
+        &self,
+        _request: Request<NodeExpandVolumeRequest>,
+    ) -> Result<Response<NodeExpandVolumeResponse>, Status> {
+        Err(Status::unimplemented("capability not supported"))
+    }
+    async fn node_get_capabilities(
+        &self,
+        request: Request<NodeGetCapabilitiesRequest>,
+    ) -> Result<Response<NodeGetCapabilitiesResponse>, Status> {
+        let _ = request;
+        use node_service_capability::{Rpc, Type, rpc};
+        crate::driver::response(NodeGetCapabilitiesResponse {
+            capabilities: vec![NodeServiceCapability {
+                r#type: Some(Type::Rpc(Rpc {
+                    r#type: rpc::Type::StageUnstageVolume as i32,
+                })),
+            }],
+        })
+    }
+    async fn node_get_info(
+        &self,
+        request: Request<NodeGetInfoRequest>,
+    ) -> Result<Response<NodeGetInfoResponse>, Status> {
+        let _ = request;
+        if self.agent.is_none() {
+            return Err(Status::failed_precondition("node role required"));
+        }
+        crate::driver::response(NodeGetInfoResponse {
+            node_id: self.node.clone(),
+            max_volumes_per_node: 64,
+            accessible_topology: Some(Topology {
+                segments: std::collections::HashMap::from([(
+                    crate::cluster::TOPOLOGY.into(),
+                    self.node.clone(),
+                )]),
+            }),
+        })
+    }
+}

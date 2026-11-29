@@ -1,0 +1,299 @@
+use localreplica_csi::{Result, Volume};
+use std::{
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+};
+fn req(s: &mut UnixStream, op: u32, off: u64, len: u32, data: &[u8]) -> (u32, Vec<u8>) {
+    let mut h = Vec::new();
+    h.extend(0x25609513u32.to_be_bytes());
+    h.extend(op.to_be_bytes());
+    h.extend(123u64.to_be_bytes());
+    h.extend(off.to_be_bytes());
+    h.extend(len.to_be_bytes());
+    s.write_all(&h).unwrap();
+    s.write_all(data).unwrap();
+    if op == 2 {
+        return (0, vec![]);
+    }
+    let mut reply = [0; 16];
+    s.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[0..4], &0x67446698u32.to_be_bytes());
+    assert_eq!(&reply[8..], &123u64.to_be_bytes());
+    let errno = u32::from_be_bytes(reply[4..8].try_into().unwrap());
+    let mut payload = vec![];
+    if op == 0 && errno == 0 {
+        payload.resize(len as usize, 0);
+        s.read_exact(&mut payload).unwrap();
+    }
+    (errno, payload)
+}
+#[test]
+fn nbd_write_flush_fua_zero_reopen_snapshot() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("a");
+    let v = Volume::init(&root, 8 << 20)?;
+    let (mut client, server) = UnixStream::pair()?;
+    client.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(localreplica_csi::nbd::serve(server, v))
+    });
+    assert_eq!(req(&mut client, 1 | (1 << 16), 0, 4096, &[17; 4096]).0, 0);
+    assert_eq!(req(&mut client, 3, 0, 0, &[]).0, 0);
+    assert_eq!(req(&mut client, 0, 0, 4096, &[]).1, vec![17; 4096]);
+    assert!(Volume::open(&root).is_err());
+    // mkfs may issue a zero command spanning most of the disk, without payload.
+    assert_eq!(req(&mut client, 6, 1 << 20, 4 << 20, &[]).0, 0);
+    assert_eq!(req(&mut client, 0, 4 << 20, 512, &[]).1, vec![0; 512]);
+    assert_eq!(
+        req(&mut client, 6 | (1 << 16) | (1 << 17), 512, 512, &[]).0,
+        0
+    );
+    assert_eq!(req(&mut client, 0, 512, 512, &[]).1, vec![0; 512]);
+    assert_eq!(req(&mut client, 4, 0, 512, &[]).0, libc::EOPNOTSUPP as u32);
+    assert_eq!(req(&mut client, 0, 1, 512, &[]).0, libc::EINVAL as u32);
+    assert_eq!(
+        req(&mut client, 0, 8 << 20, 512, &[]).0,
+        libc::EINVAL as u32
+    );
+    // Invalid write flags must consume the payload and preserve stream framing.
+    assert_eq!(
+        req(&mut client, 1 | (1 << 20), 0, 512, &[99; 512]).0,
+        libc::EINVAL as u32
+    );
+    assert_eq!(req(&mut client, 0, 0, 512, &[]).1, vec![17; 512]);
+    req(&mut client, 2, 0, 0, &[]);
+    thread.join().unwrap()?;
+    let rt = tokio::runtime::Builder::new_current_thread().build()?;
+    let a = Volume::open(&root)?;
+    assert_eq!(rt.block_on(a.read(512, 512))?, vec![0; 512]);
+    a.snapshot()?;
+    let b = temp.path().join("b");
+    a.sync_to(&b, None)?;
+    drop(a);
+    let f = Volume::open(&b)?;
+    f.promote(true)?;
+    assert_eq!(rt.block_on(f.read(0, 512))?, vec![17; 512]);
+    Ok(())
+}
+#[test]
+fn rejects_oversize_and_truncated_frames() -> Result<()> {
+    for oversized in [true, false] {
+        let temp = tempfile::tempdir()?;
+        let v = Volume::init(&temp.path().join("a"), 8 << 20)?;
+        let (mut c, s) = UnixStream::pair()?;
+        let t = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(localreplica_csi::nbd::serve(s, v))
+        });
+        if oversized {
+            let mut h = [0; 28];
+            h[..4].copy_from_slice(&0x25609513u32.to_be_bytes());
+            h[24..].copy_from_slice(&(64u32 << 20).to_be_bytes());
+            c.write_all(&h)?;
+        } else {
+            c.write_all(&[1, 2, 3])?;
+        }
+        c.shutdown(std::net::Shutdown::Write)?;
+        assert!(t.join().unwrap().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn online_snapshots_preserve_each_point_and_continue_io() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("a");
+    let v = Volume::init(&root, 8 << 20)?;
+    let (mut c, s) = UnixStream::pair()?;
+    c.set_read_timeout(Some(std::time::Duration::from_secs(20)))?;
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(localreplica_csi::nbd::serve(s, v))
+    });
+    // Wait for control endpoint without racing exporter startup.
+    for _ in 0..200 {
+        if root.join("control.sock").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut points = vec![];
+    for byte in 1..=3u8 {
+        assert_eq!(req(&mut c, 1 | (1 << 16), 0, 4096, &[byte; 4096]).0, 0);
+        let reply = localreplica_csi::control::snapshot(&root)?;
+        let state: localreplica_csi::State = serde_json::from_value(reply["state"].clone())?;
+        points.push((byte, state));
+        assert_eq!(req(&mut c, 0, 0, 4096, &[]).1, vec![byte; 4096]);
+    }
+    // Force the normal layer-limit preparation error, then restore valid metadata.
+    let before = std::fs::read(root.join("state.json"))?;
+    let mut limited: localreplica_csi::State = serde_json::from_slice(&before)?;
+    while limited.layers.len() < 62 {
+        limited.layers.push(limited.layers[0].clone());
+    }
+    std::fs::write(root.join("state.json"), serde_json::to_vec(&limited)?)?;
+    assert!(localreplica_csi::control::snapshot(&root).is_err());
+    assert_eq!(req(&mut c, 0, 0, 4096, &[]).1, vec![3; 4096]);
+    std::fs::write(root.join("state.json"), before)?;
+    // A non-socket client command is rejected without changing volume state.
+    let mut invalid = UnixStream::connect(root.join("control.sock"))?;
+    invalid.write_all(b"X")?;
+    let mut reply = String::new();
+    invalid.read_to_string(&mut reply)?;
+    assert!(reply.contains("error"));
+    assert_eq!(req(&mut c, 1, 4096, 512, &[99; 512]).0, 0);
+    req(&mut c, 2, 0, 0, &[]);
+    thread.join().unwrap()?;
+    assert!(!root.join("control.sock").exists());
+    let rt = tokio::runtime::Builder::new_current_thread().build()?;
+    for (byte, mut state) in points {
+        let dst = t.path().join(format!("restore-{byte}"));
+        std::fs::create_dir(&dst)?;
+        for layer in &state.layers {
+            std::fs::copy(root.join(&layer.name), dst.join(&layer.name))?;
+        }
+        state.active = None;
+        std::fs::write(dst.join("state.json"), serde_json::to_vec(&state)?)?;
+        let f = Volume::open(&dst)?;
+        f.promote(true)?;
+        assert_eq!(rt.block_on(f.read(0, 4096))?, vec![byte; 4096]);
+        assert_eq!(rt.block_on(f.read(4096, 512))?, vec![0; 512]);
+    }
+    Ok(())
+}
+
+#[test]
+fn commit_failure_stops_exporter_without_writing_old_branch() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("a");
+    let v = Volume::init(&root, 8 << 20)?;
+    let (mut c, s) = UnixStream::pair()?;
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(localreplica_csi::nbd::serve(s, v))
+    });
+    for _ in 0..200 {
+        if root.join("control.sock").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(req(&mut c, 1, 0, 512, &[7; 512]).0, 0);
+    let before = std::fs::read(root.join("state.json"))?;
+    std::fs::create_dir(root.join("state.json.tmp"))?;
+    assert!(localreplica_csi::control::snapshot(&root).is_err());
+    assert!(thread.join().unwrap().is_err());
+    assert_eq!(before, std::fs::read(root.join("state.json"))?);
+    assert!(!root.join("control.sock").exists());
+    // A durable intent now exists: fail closed until the obstruction is removed,
+    // then replay the fully prepared layout rather than silently ignore it.
+    assert!(Volume::open(&root).is_err());
+    std::fs::remove_dir(root.join("state.json.tmp"))?;
+    let rt = tokio::runtime::Builder::new_current_thread().build()?;
+    assert_eq!(
+        rt.block_on(Volume::open(&root)?.read(0, 512))?,
+        vec![7; 512]
+    );
+    Ok(())
+}
+
+#[test]
+fn online_compaction_keeps_connection_and_failure_does_not_publish() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("a");
+    let v = Volume::init(&root, 8 << 20)?;
+    let (mut c, s) = UnixStream::pair()?;
+    c.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(localreplica_csi::nbd::serve(s, v))
+    });
+    for _ in 0..200 {
+        if root.join("control.sock").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    for byte in 1..=3u8 {
+        assert_eq!(req(&mut c, 1, 0, 512, &[byte; 512]).0, 0);
+        localreplica_csi::control::snapshot(&root)?;
+    }
+    // Fail history preparation before commit. The original active branch stays usable.
+    std::fs::write(root.join("history"), b"block history creation")?;
+    let before = std::fs::read(root.join("state.json"))?;
+    assert!(localreplica_csi::control::compact(&root).is_err());
+    assert_eq!(std::fs::read(root.join("state.json"))?, before);
+    assert_eq!(req(&mut c, 0, 0, 512, &[]).1, vec![3; 512]);
+    std::fs::remove_file(root.join("history"))?;
+    let result = localreplica_csi::control::compact(&root)?;
+    assert_eq!(result["state"]["layers"].as_array().unwrap().len(), 1);
+    assert_eq!(req(&mut c, 0, 0, 512, &[]).1, vec![3; 512]);
+    assert_eq!(req(&mut c, 1, 512, 512, &[4; 512]).0, 0);
+    localreplica_csi::control::snapshot(&root)?;
+    assert_eq!(req(&mut c, 0, 512, 512, &[]).1, vec![4; 512]);
+    req(&mut c, 2, 0, 0, &[]);
+    thread.join().unwrap()?;
+    Ok(())
+}
+
+#[test]
+fn mounted_rolling_requests_coalesce_without_interrupting_writes() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("a");
+    let v = Volume::init(&root, 8 << 20)?;
+    let (mut c, s) = UnixStream::pair()?;
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(localreplica_csi::nbd::serve(s, v))
+    });
+    for _ in 0..200 {
+        if root.join("control.sock").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(req(&mut c, 1, 0, 512, &[7; 512]).0, 0);
+    let first = localreplica_csi::control::rolling_begin(&root)?;
+    for byte in 8..=12u8 {
+        assert_eq!(req(&mut c, 1, 0, 512, &[byte; 512]).0, 0);
+        assert_eq!(localreplica_csi::control::rolling_begin(&root)?, first);
+    }
+    assert!(localreplica_csi::control::snapshot(&root).is_err());
+    assert_eq!(req(&mut c, 0, 0, 512, &[]).1, vec![12; 512]);
+    let dst = t.path().join("b");
+    let target = dst.clone();
+    let checkpoint: localreplica_csi::State = serde_json::from_value(first["checkpoint"].clone())?;
+    let id = checkpoint.volume_id.clone();
+    let (mut tx, mut rx) = UnixStream::pair()?;
+    let receiver = std::thread::spawn(move || {
+        localreplica_csi::transport::receive(&target, &id, &mut rx).is_ok()
+    });
+    let ack = localreplica_csi::transport::send(&root, &mut tx)?;
+    drop(tx);
+    assert!(receiver.join().unwrap());
+    let mut wrong = ack.clone();
+    wrong.checkpoint_seq += 1;
+    assert!(localreplica_csi::control::rolling_ack(&root, &wrong).is_err());
+    localreplica_csi::control::rolling_ack(&root, &ack)?;
+    assert!(!root.join("pins/internal-rolling.json").exists());
+    assert_eq!(req(&mut c, 1, 512, 512, &[19; 512]).0, 0);
+    assert_eq!(req(&mut c, 0, 0, 512, &[]).1, vec![12; 512]);
+    req(&mut c, 2, 0, 0, &[]);
+    thread.join().unwrap()?;
+    let rt = tokio::runtime::Builder::new_current_thread().build()?;
+    assert_eq!(rt.block_on(Volume::open(&dst)?.read(0, 512))?, vec![7; 512]);
+    Ok(())
+}

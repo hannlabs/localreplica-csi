@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Render complete LocalReplica install resources offline. Does not contact Kubernetes."""
+import argparse,base64,json,subprocess
+from pathlib import Path
+import yaml
+p=argparse.ArgumentParser();p.add_argument('--binary',type=Path,required=True);p.add_argument('--image',required=True);p.add_argument('--tls-directory',type=Path);p.add_argument('--monitoring',action='store_true',help='include optional ServiceMonitor and PrometheusRule (requires Prometheus Operator)');p.add_argument('--replicas',choices=['1','2'],default='1');a=p.parse_args()
+if a.replicas=='2' and not a.tls_directory:p.error('replicas=2 requires a directory of node certificates')
+items=list(yaml.safe_load_all(Path(__file__).with_name('install.yaml').read_text()))
+crd=json.loads(subprocess.check_output([str(a.binary.resolve()),'crd']));items.insert(1,crd)
+if a.tls_directory:
+ files={f.name:f for f in a.tls_directory.iterdir() if f.is_file() and (f.name=='ca.pem' or f.suffix in ('.pem','.key')) and f.name!='ca.key'}
+ if 'ca.pem' not in files:p.error('TLS directory requires ca.pem')
+ for name in files:
+  if name.endswith('.pem') and name!='ca.pem' and name[:-4]+'.key' not in files:p.error('missing key for '+name)
+ items.insert(2,{'apiVersion':'v1','kind':'Secret','metadata':{'name':'localreplica-node-tls','namespace':'localreplica-system'},'type':'Opaque','data':{name:base64.b64encode(f.read_bytes()).decode() for name,f in files.items()}})
+for item in items:
+ if item['kind'] in ('Deployment','DaemonSet'):
+  spec=item['spec']['template']['spec'];container=spec['containers'][0];container['image']=a.image
+  if a.tls_directory:
+   spec['volumes'].append({'name':'tls','secret':{'secretName':'localreplica-node-tls','defaultMode':256}})
+   container.setdefault('env',[]).append({'name':'LOCALREPLICA_TLS_DIR','value':'/certs'})
+   container['volumeMounts'].append({'name':'tls','mountPath':'/certs','readOnly':True})
+  if item['kind']=='DaemonSet':
+   # Pod IP is routable in a normal cluster. Replica peers use node InternalIP;
+   # hostNetwork makes the authenticated endpoint reachable at that identity.
+   spec['hostNetwork']=True;spec['dnsPolicy']='ClusterFirstWithHostNet'
+ if item['kind']=='StorageClass':item['parameters']={'replicas':a.replicas,'replicaIntervalSeconds':'30'}
+if a.monitoring:
+ items.extend(yaml.safe_load_all(Path(__file__).with_name('monitoring').joinpath('service-monitor.yaml').read_text()))
+ items.append({'apiVersion':'monitoring.coreos.com/v1','kind':'PrometheusRule','metadata':{'name':'localreplica-csi','namespace':'localreplica-system','labels':{'app.kubernetes.io/part-of':'localreplica-csi'}},'spec':yaml.safe_load(Path(__file__).with_name('monitoring').joinpath('alerts.yaml').read_text())})
+print(json.dumps({'apiVersion':'v1','kind':'List','items':items},indent=2))

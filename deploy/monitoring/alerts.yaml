@@ -1,0 +1,319 @@
+groups:
+- name: localreplica-csi
+  interval: 30s
+  rules:
+  - alert: LocalReplicaTargetDown
+    expr: up{job=~"localreplica-(node|controller)"} == 0
+    for: 2m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica metrics target is unreachable
+      description: Inspect the Pod, node, Service endpoints and scrape connectivity.
+        Storage health is unknown, not healthy.
+  - alert: LocalReplicaNodeMetricsMissing
+    expr: absent_over_time(localreplica_build_info{role="node"}[5m])
+    for: 1m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: All LocalReplica node metrics disappeared
+      description: Verify ServiceMonitor selection, discovery, endpoints and deployment.
+        An absent target is not covered by up == 0.
+  - alert: LocalReplicaControllerMetricsMissing
+    expr: absent_over_time(localreplica_build_info{role="controller"}[5m])
+    for: 1m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: All LocalReplica controller metrics disappeared
+      description: Verify ServiceMonitor selection, discovery, endpoints and deployment.
+        An absent target is not covered by up == 0.
+  - alert: LocalReplicaCollectionStale
+    expr: time() - localreplica_metrics_last_success_timestamp_seconds > 120
+    for: 2m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica inventory collection is stale
+      description: HTTP is alive but inventory collection cannot complete. Inspect
+        Kubernetes API access, agent lock contention and filesystem I/O. Cached volume
+        metrics may be stale.
+  - alert: LocalReplicaCollectionFailing
+    expr: localreplica_metrics_collection_success == 0
+    for: 2m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica metrics inventory collection is failing
+      description: Inspect logs; do not infer storage health from cached or missing
+        metrics.
+  - alert: LocalReplicaReconcileStalled
+    expr: (time() - localreplica_reconcile_last_success_timestamp_seconds > 180) and on (cluster,
+      namespace, job, instance) localreplica_build_info{role="node"}
+    for: 2m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica node reconciliation has no recent successful pass
+      description: Inspect API errors, per-volume failures and blocked work. The metrics
+        collector is independent from reconciliation.
+  - alert: LocalReplicaVolumeUnavailable
+    expr: max by (cluster, namespace, node, volume) (localreplica_volume_state{phase=~"RecoveryRequired|NeedsRemount|Degraded"}
+      or localreplica_local_volume_state{phase=~"RecoveryRequired|NeedsRemount|Degraded"})
+      == 1
+    for: 2m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica volume needs attention
+      description: Inspect the reported phase. NeedsRemount requires controlled Pod
+        recreation; RecoveryRequired needs explicit rollback. Do not forcibly promote
+        or clear health markers.
+  - alert: LocalReplicaReplicaRecoveryPointUnknown
+    expr: (localreplica_volume_replica_required == 1) and on (cluster, namespace, node, volume)
+      (localreplica_volume_replica_checkpoint_timestamp_seconds == 0)
+    for: 5m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica volume has no known remote recovery-point timestamp
+      description: The first complete replica may not exist, or legacy metadata has
+        no timestamp. Inspect replication; a fresh observation or acknowledgement
+        is not a fresh checkpoint.
+  - alert: LocalReplicaReplicaRecoveryPointWarning
+    expr: (localreplica_volume_replica_required == 1) and on (cluster, namespace, node, volume)
+      (localreplica_volume_replica_checkpoint_timestamp_seconds > 0) and on (cluster, namespace,
+      node, volume) (time() - localreplica_volume_replica_checkpoint_timestamp_seconds >
+      300)
+    for: 2m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica remote recovery point is too old
+      description: Latest complete replica is older than 300 seconds. Actual rollback
+        exposure exceeds this value, independent of the configured replication interval.
+  - alert: LocalReplicaReplicaRecoveryPointCritical
+    expr: (localreplica_volume_replica_required == 1) and on (cluster, namespace, node, volume)
+      (localreplica_volume_replica_checkpoint_timestamp_seconds > 0) and on (cluster, namespace,
+      node, volume) (time() - localreplica_volume_replica_checkpoint_timestamp_seconds >
+      1800)
+    for: 1m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica remote recovery point is too old
+      description: Latest complete replica is older than 1800 seconds. Actual rollback
+        exposure exceeds this value, independent of the configured replication interval.
+  - alert: LocalReplicaCheckpointClockSkew
+    expr: (localreplica_volume_replica_required == 1) and on (cluster, namespace, node, volume)
+      (localreplica_volume_replica_checkpoint_timestamp_seconds > time() + 300)
+    for: 2m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica checkpoint timestamp is in the future
+      description: Check node and Prometheus clock synchronization. Recovery-point
+        age is unreliable until corrected.
+  - alert: LocalReplicaDiskSpaceLow
+    expr: localreplica_filesystem_available_bytes / localreplica_filesystem_size_bytes < 0.15
+    for: 5m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica storage filesystem is running low
+      description: Free space safely; retained checkpoints and pins must not be deleted
+        to silence this alert.
+  - alert: LocalReplicaDiskSpaceCritical
+    expr: (localreplica_filesystem_available_bytes - localreplica_filesystem_reserved_bytes < 67108864)
+      or (localreplica_filesystem_available_bytes / localreplica_filesystem_size_bytes < 0.05)
+    for: 1m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica storage filesystem is critically low
+      description: Unallocated reservations consume remaining space. New replication
+        and maintenance may be rejected; active writes can hit ENOSPC.
+  - alert: LocalReplicaInodesLow
+    expr: localreplica_filesystem_free_inodes / localreplica_filesystem_inodes < 0.05
+    for: 5m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica storage filesystem has few free inodes
+      description: Inspect filesystem usage and retained artifacts; byte capacity
+        alone does not protect metadata writes.
+  - alert: LocalReplicaSpaceReservationsRejected
+    expr: increase(localreplica_space_rejections_total[10m]) > 0
+    for: 1m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica tasks were rejected for insufficient space
+      description: Inspect data filesystem availability and reserved capacity. The
+        last complete recovery point is deliberately retained.
+  - alert: LocalReplicaIOErrors
+    expr: sum by (cluster, namespace, job, instance) (increase(localreplica_operation_errors_total{operation=~"nbd_.*"}[5m]))
+      > 0
+    for: 0m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica NBD requests failed
+      description: Inspect volume health and backend logs before attempting recovery.
+        Invalid requests also count; determine the actual cause.
+  - alert: LocalReplicaExporterExited
+    expr: increase(localreplica_nbd_unexpected_exits_total[5m]) > 0
+    for: 0m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica NBD exporter ended unexpectedly
+      description: Inspect failed mounts and volume health. Recreate Pods only after
+        determining whether explicit data recovery is needed.
+  - alert: LocalReplicaReplicationFailing
+    expr: sum by (cluster, namespace, job, instance) (increase(localreplica_operation_errors_total{operation=~"replication_send|replication_receive"}[10m]))
+      >= 3
+    for: 2m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica replication is repeatedly failing
+      description: Check peer reachability, authentication, disk space and transfer
+        progress. Recovery-point age alerts quantify data exposure.
+  - alert: LocalReplicaMaintenanceFailing
+    expr: sum by (cluster, namespace, job, instance) (increase(localreplica_operation_errors_total{operation=~"snapshot|compact|gc|online_.*"}[10m]))
+      >= 3
+    for: 2m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica maintenance operations are repeatedly failing
+      description: Inspect task logs and retained references. Do not remove pins or
+        commit intents manually.
+  - alert: LocalReplicaSlowIO
+    expr: histogram_quantile(0.99, sum by (cluster, namespace, job, instance, le)
+      (rate(localreplica_operation_duration_seconds_bucket{operation=~"nbd_read|nbd_write|nbd_flush"}[5m])))
+      > 1
+    for: 10m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica p99 block I/O latency exceeds one second
+      description: Inspect local disk and competing maintenance. This is process-wide
+        latency, not per-volume tracing.
+  - alert: LocalReplicaVolumeInventoryUnreadable
+    expr: localreplica_local_volume_collection_success == 0
+    for: 5m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica cannot inspect a local volume layout
+      description: Check volume metadata and filesystem errors. Read-only inventory
+        does not validate image hashes and cannot authorize recovery or GC.
+  - alert: LocalReplicaLayerBacklog
+    expr: localreplica_local_volume_layer_files > 48
+    for: 15m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica volume image layers are accumulating
+      description: Inspect transfer pins, retained history and compaction progress
+        before reaching the chain limit.
+  - alert: LocalReplicaDeleteStuck
+    expr: localreplica_volume_delete_requested == 1
+    for: 15m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica volume deletion is waiting
+      description: Check mounts, both nodes and finalizers. An offline node is not
+        proof that physical data was deleted.
+  - alert: LocalReplicaNodeAgentUnavailable
+    expr: kube_daemonset_status_number_available{namespace="localreplica-system",daemonset="localreplica-node"}
+      < kube_daemonset_status_desired_number_scheduled{namespace="localreplica-system",daemonset="localreplica-node"}
+    for: 5m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica node DaemonSet is missing available agents
+      description: Requires kube-state-metrics. This catches removed discovery targets
+        that no longer produce up samples.
+  - alert: LocalReplicaControllerUnavailable
+    expr: kube_deployment_status_replicas_available{namespace="localreplica-system",deployment="localreplica-controller"}
+      < 1
+    for: 2m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica controller has no available replica
+      description: Requires kube-state-metrics. Existing data I/O may continue, but
+        provisioning and recovery cannot be assumed available.
+  - alert: LocalReplicaKubernetesInventoryMissing
+    expr: absent_over_time(kube_daemonset_status_desired_number_scheduled{namespace="localreplica-system",daemonset="localreplica-node"}[10m])
+    for: 1m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica Kubernetes availability inventory is absent
+      description: Check kube-state-metrics and Prometheus selectors. Without inventory,
+        per-node targets that disappear from discovery cannot be reliably detected.
+  - alert: LocalReplicaExpectedNodeMetricsMissing
+    expr: localreplica_node_metrics_expected == 1 unless on (cluster, namespace, node) label_replace(localreplica_build_info{role="node"},
+      "node", "$1", "kubernetes_node", "(.+)")
+    for: 5m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica assigned node has no metrics
+      description: The controller assigns primary or replica data to this node, but
+        its metrics disappeared. Check discovery and the agent. kubernetes_node target
+        relabeling is required.
+  - alert: LocalReplicaVolumeUnobserved
+    expr: localreplica_volume_state{phase="Unknown"} == 1
+    for: 10m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica volume has no observed state
+      description: Inspect provisioning, node agent and API permissions. Missing status
+        is not a healthy or complete replica.
+  - alert: LocalReplicaIOStalled
+    expr: localreplica_operation_oldest_inflight_seconds{operation=~"nbd_.*"} > 120
+    for: 1m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica block request has not completed for over two minutes
+      description: A live exporter may be blocked in local I/O while HTTP and inventory
+        remain healthy. Inspect disk and kernel state; do not infer success from completed-request
+        latency.

@@ -1,0 +1,637 @@
+//! One process owns all volumes. Each NBD session is isolated on its own thread.
+use crate::{
+    Result, Volume,
+    cluster::valid_id,
+    error,
+    store::{LocalVolume, Store},
+};
+use std::{
+    collections::HashMap,
+    ffi::CString,
+    fs::{self, File, OpenOptions},
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+struct Worker {
+    handle: thread::JoinHandle<std::result::Result<(), String>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+pub struct Agent {
+    pub root: PathBuf,
+    pub node: String,
+    pub kubelet: PathBuf,
+    pub store: Store,
+    workers: HashMap<String, Worker>,
+    _lock: File,
+}
+fn command(program: &str, args: &[&str]) -> Result<()> {
+    let o = Command::new(program).args(args).output()?;
+    if !o.status.success() {
+        return Err(error(&format!(
+            "{program}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        )));
+    }
+    Ok(())
+}
+fn mount(source: &Path, target: &Path, kind: Option<&str>, flags: libc::c_ulong) -> Result<()> {
+    let s = CString::new(source.as_os_str().as_encoded_bytes())?;
+    let t = CString::new(target.as_os_str().as_encoded_bytes())?;
+    let k = kind.map(CString::new).transpose()?;
+    // SAFETY: CStrings outlive the synchronous syscall, null data means no options.
+    if unsafe {
+        libc::mount(
+            s.as_ptr(),
+            t.as_ptr(),
+            k.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            flags,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+fn mounted(p: &Path) -> Result<bool> {
+    let target = p.to_str().ok_or_else(|| error("invalid mount path"))?;
+    Ok(fs::read_to_string("/proc/self/mountinfo")?
+        .lines()
+        .any(|l| l.split_whitespace().nth(4) == Some(target)))
+}
+fn unmount(p: &Path) -> Result<()> {
+    if !mounted(p)? {
+        return Ok(());
+    }
+    let p = CString::new(p.as_os_str().as_encoded_bytes())?;
+    // SAFETY: live NUL-terminated pathname, no force/detach flags.
+    if unsafe { libc::umount2(p.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+impl Agent {
+    pub fn open(root: &Path, node: &str, kubelet: &Path) -> Result<Self> {
+        if node.is_empty() {
+            return Err(error("empty node identity"));
+        }
+        fs::create_dir_all(root)?;
+        let root = fs::canonicalize(root)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("AGENT.lock"))?;
+        lock.try_lock()?;
+        fs::create_dir_all(root.join("volumes"))?;
+        let store = Store::open(&root.join("node.db"))?;
+        Ok(Self {
+            root,
+            node: node.into(),
+            kubelet: kubelet.into(),
+            store,
+            workers: HashMap::new(),
+            _lock: lock,
+        })
+    }
+    pub fn volume_path(&self, id: &str) -> Result<PathBuf> {
+        if !valid_id(id) {
+            return Err(error("invalid volume id"));
+        }
+        Ok(self.root.join("volumes").join(id))
+    }
+    fn target(&self, path: &str) -> Result<PathBuf> {
+        let p = Path::new(path);
+        if !p.is_absolute()
+            || !p.starts_with(&self.kubelet)
+            || p == self.kubelet
+            || path.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(error("target outside kubelet root"));
+        }
+        let mut current = PathBuf::new();
+        for component in p.components() {
+            current.push(component);
+            if let Ok(m) = fs::symlink_metadata(&current)
+                && m.file_type().is_symlink()
+            {
+                return Err(error("symlink in mount target"));
+            }
+        }
+        fs::create_dir_all(p)?;
+        Ok(p.into())
+    }
+    fn reserve(&mut self, id: &str, bytes: u64) -> Result<LocalVolume> {
+        if let Some(v) = self.store.get(id)? {
+            if v.bytes != bytes {
+                return Err(error("volume capacity conflict"));
+            }
+            return Ok(v);
+        }
+        let used = self.store.list()?;
+        let n = (0..64)
+            .find(|n| {
+                !used.iter().any(|v| v.device == *n)
+                    && !Path::new(&format!("/sys/block/nbd{n}/pid")).exists()
+            })
+            .ok_or_else(|| error("no free NBD device"))?;
+        if !Path::new(&format!("/sys/block/nbd{n}")).exists() {
+            return Err(error("kernel NBD devices unavailable"));
+        }
+        let v = LocalVolume {
+            id: id.into(),
+            bytes,
+            device: n,
+            phase: "Reserved".into(),
+            staging: String::new(),
+        };
+        self.store.reserve(&v)?;
+        Ok(v)
+    }
+    fn ensure_worker(&mut self, v: &LocalVolume) -> Result<PathBuf> {
+        let path = self.volume_path(&v.id)?;
+        let device = PathBuf::from(format!("/dev/nbd{}", v.device));
+        if !device.exists() {
+            let c = CString::new(device.as_os_str().as_encoded_bytes())?;
+            // SAFETY: creates only an allocated Linux NBD device (major 43).
+            if unsafe {
+                libc::mknod(
+                    c.as_ptr(),
+                    libc::S_IFBLK | 0o600,
+                    libc::makedev(43, v.device),
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        let m = fs::metadata(&device)?;
+        if !m.file_type().is_block_device()
+            || libc::major(m.rdev()) != 43
+            || libc::minor(m.rdev()) != v.device
+        {
+            return Err(error("unexpected NBD device identity"));
+        }
+        if self
+            .workers
+            .get(&v.id)
+            .is_some_and(|h| !h.handle.is_finished())
+        {
+            return Ok(device);
+        }
+        if let Some(old) = self.workers.remove(&v.id) {
+            let _ = old.handle.join();
+        }
+        let pid = PathBuf::from(format!("/sys/block/nbd{}/pid", v.device));
+        if pid.exists() {
+            return Err(error("NBD session belongs to an unknown owner"));
+        }
+        let d = device.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = stop.clone();
+        let handle = thread::spawn(move || {
+            crate::nbd::attach_managed(&path, &d, signal).map_err(|e| e.to_string())
+        });
+        self.workers.insert(v.id.clone(), Worker { handle, stop });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if pid.exists() && self.volume_path(&v.id)?.join("control.sock").exists() {
+                return Ok(device);
+            }
+            if self.workers[&v.id].handle.is_finished() {
+                let h = self.workers.remove(&v.id).unwrap();
+                return Err(error(&format!("exporter failed: {:?}", h.handle.join())));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        Err(error("NBD attach timed out"))
+    }
+    pub fn prepare_recovery(
+        &mut self,
+        id: &str,
+        bytes: u64,
+        recovery: &crate::cluster::RecoveryPolicy,
+    ) -> Result<()> {
+        if !recovery.operator_fenced || !recovery.rollback_accepted {
+            return Err(error("recovery acknowledgements missing"));
+        }
+        let root = self.volume_path(id)?;
+        let local = self.reserve(id, bytes)?;
+        let next_epoch = recovery
+            .writer_epoch
+            .checked_add(1)
+            .ok_or_else(|| error("writer epoch overflow"))?;
+        if root.exists() {
+            // The live exporter may own the volume lock on an idempotent CSI retry.
+            let state: crate::State = serde_json::from_slice(&fs::read(root.join("state.json"))?)?;
+            if state.volume_id != recovery.backend_volume_id
+                || state.writer_epoch != next_epoch
+                || state.size != bytes
+            {
+                return Err(error("recovery destination identity conflicts"));
+            }
+            if local.phase == "Reserved" {
+                self.store.phase(id, "Formatted", "")?;
+            }
+            return Ok(());
+        }
+        if !crate::cluster::valid_id(&recovery.source_volume) {
+            return Err(error("invalid recovery source"));
+        }
+        let replica = self.root.join("replicas").join(&recovery.source_volume);
+        let source = Volume::open(&replica)?;
+        let state = source.state()?;
+        if state.active.is_some()
+            || state.volume_id != recovery.backend_volume_id
+            || state.writer_epoch != recovery.writer_epoch
+            || state.checkpoint_seq < recovery.minimum_checkpoint
+            || state.size != bytes
+        {
+            return Err(error(
+                "replica is not the requested complete recovery point",
+            ));
+        }
+        let pending = root.with_extension("creating");
+        if pending.exists() {
+            fs::remove_dir_all(&pending)?;
+        }
+        source.reseed_to(&pending)?;
+        {
+            let target = Volume::open(&pending)?;
+            target.promote(true)?;
+        }
+        fs::rename(&pending, &root)?;
+        File::open(root.parent().unwrap())?.sync_all()?;
+        self.store.phase(id, "Formatted", "")?;
+        Ok(())
+    }
+    pub fn retire(&mut self, id: &str) -> Result<String> {
+        if self
+            .workers
+            .get(id)
+            .is_some_and(|w| !w.handle.is_finished())
+        {
+            return Err(error("fence attestation contradicts a live local writer"));
+        }
+        if let Some(volume) = self.store.get(id)? {
+            if Path::new(&format!("/sys/block/nbd{}/pid", volume.device)).exists() {
+                return Err(error("retired volume still has a kernel session"));
+            }
+            for target in self.store.publications(id)? {
+                if mounted(Path::new(&target))? {
+                    return Err(error("retired volume still has a published mount"));
+                }
+                self.store.unpublish(id, &target)?;
+            }
+            if !volume.staging.is_empty() && mounted(Path::new(&volume.staging))? {
+                return Err(error("retired volume still has a staging mount"));
+            }
+            self.store.phase(id, "Retired", "")?;
+        }
+        Ok("Retired".into())
+    }
+    pub fn replication_source(&self, id: &str) -> Result<Option<PathBuf>> {
+        let Some(v) = self.store.get(id)? else {
+            return Ok(None);
+        };
+        let eligible = v.phase == "Detached"
+            || (v.phase == "Staged"
+                && self
+                    .workers
+                    .get(id)
+                    .is_some_and(|w| !w.handle.is_finished()));
+        let root = self.volume_path(id)?;
+        if !eligible || !root.join("state.json").exists() {
+            return Ok(None);
+        }
+        if root.join("io-health").exists() && fs::read(root.join("io-health"))? != b"0" {
+            return Ok(None);
+        }
+        Ok(Some(root))
+    }
+    pub fn reconcile_volume(&mut self, id: &str, bytes: u64) -> Result<String> {
+        let root = self.volume_path(id)?;
+        let v = self.reserve(id, bytes)?;
+        if !root.exists() {
+            let pending = root.with_extension("creating");
+            if pending.exists() {
+                fs::remove_dir_all(&pending)?;
+            }
+            Volume::init(&pending, bytes)?;
+            fs::rename(pending, &root)?;
+            File::open(root.parent().unwrap())?.sync_all()?;
+        }
+        let worker_live = self
+            .workers
+            .get(id)
+            .is_some_and(|h| !h.handle.is_finished());
+        let health = if root.join("io-health").exists() {
+            fs::read(root.join("io-health"))?
+        } else {
+            b"0".to_vec()
+        };
+        // 2 is the durable in-flight guard, not a failed write while its
+        // exporter is still running. After exporter loss it requires recovery.
+        if health != b"0" && !(health == b"2" && worker_live) {
+            self.store.phase(id, "RecoveryRequired", &v.staging)?;
+            return Ok("RecoveryRequired".into());
+        }
+        if matches!(v.phase.as_str(), "Staged" | "StagePending" | "NeedsRemount")
+            && self.workers.get(id).is_none_or(|h| h.handle.is_finished())
+        {
+            self.store.phase(id, "NeedsRemount", &v.staging)?;
+            return Ok("NeedsRemount".into());
+        }
+        Ok(if v.phase == "Reserved" {
+            "Allocated".into()
+        } else {
+            v.phase
+        })
+    }
+    pub fn stage(&mut self, id: &str, bytes: u64, target: &str) -> Result<()> {
+        let root = self.volume_path(id)?;
+        let target_path = self.target(target)?;
+        let mut v = self.reserve(id, bytes)?;
+        if !v.staging.is_empty() && v.staging != target {
+            return Err(error("volume staged at another path"));
+        }
+        if mounted(&target_path)? {
+            let device = PathBuf::from(format!("/dev/nbd{}", v.device));
+            if v.phase != "Staged" || self.workers.get(id).is_none_or(|h| h.handle.is_finished()) {
+                self.store.phase(id, "NeedsRemount", target)?;
+                return Err(error("stale session: unpublish and unstage before remount"));
+            }
+            if fs::metadata(&target_path)?.dev() != fs::metadata(device)?.rdev() {
+                return Err(error("staging mount has another device"));
+            }
+            return Ok(());
+        }
+        if !root.exists() {
+            let pending = root.with_extension("creating");
+            if pending.exists() {
+                fs::remove_dir_all(&pending)?;
+            }
+            Volume::init(&pending, bytes)?;
+            fs::rename(pending, &root)?;
+            File::open(root.parent().unwrap())?.sync_all()?;
+        }
+        let device = self.ensure_worker(&v)?;
+        if matches!(v.phase.as_str(), "Reserved" | "Formatting") {
+            self.store.phase(id, "Formatting", target)?;
+            command(
+                "mkfs.ext4",
+                &[
+                    "-q",
+                    "-F",
+                    "-E",
+                    "nodiscard,lazy_itable_init=0,lazy_journal_init=0",
+                    device.to_str().unwrap(),
+                ],
+            )?;
+            self.store.phase(id, "Formatted", target)?;
+            v.phase = "Formatted".into();
+        }
+        if v.phase == "RecoveryRequired" {
+            return Err(error("volume requires explicit data recovery"));
+        }
+        // Persist the ownership intent before mounting; a crash cannot leave an
+        // untracked mount or cause a later retry to format it again.
+        self.store.phase(id, "StagePending", target)?;
+        mount(
+            &device,
+            &target_path,
+            Some("ext4"),
+            libc::MS_NODEV | libc::MS_NOSUID,
+        )?;
+        self.store.phase(id, "Staged", target)?;
+        Ok(())
+    }
+    pub fn publish(&mut self, id: &str, staging: &str, target: &str, readonly: bool) -> Result<()> {
+        let s = self.target(staging)?;
+        let t = self.target(target)?;
+        let v = self
+            .store
+            .get(id)?
+            .ok_or_else(|| error("volume not staged"))?;
+        if v.phase != "Staged"
+            || v.staging != staging
+            || !mounted(&s)?
+            || self.workers.get(id).is_none_or(|h| h.handle.is_finished())
+        {
+            return Err(error("volume is not staged here"));
+        }
+        self.store.publish(id, target, readonly)?;
+        if mounted(&t)? {
+            if fs::metadata(&s)?.dev() != fs::metadata(&t)?.dev() {
+                return Err(error("publish target device mismatch"));
+            }
+        } else {
+            mount(&s, &t, None, libc::MS_BIND)?;
+        }
+        // A prior attempt may have bound the target but failed remounting it.
+        // Retry must finish enforcing readonly before acknowledging publication.
+        if readonly {
+            mount(
+                &s,
+                &t,
+                None,
+                libc::MS_BIND
+                    | libc::MS_REMOUNT
+                    | libc::MS_RDONLY
+                    | libc::MS_NODEV
+                    | libc::MS_NOSUID,
+            )?;
+        }
+        Ok(())
+    }
+    pub fn unpublish(&mut self, id: &str, target: &str) -> Result<()> {
+        let t = self.target(target)?;
+        if self.store.publications(id)?.iter().any(|p| p == target) {
+            unmount(&t)?;
+            self.store.unpublish(id, target)?;
+        } else if mounted(&t)? {
+            return Err(error("refusing to unmount unowned target"));
+        }
+        Ok(())
+    }
+    pub fn unstage(&mut self, id: &str, target: &str) -> Result<()> {
+        let t = self.target(target)?;
+        let Some(v) = self.store.get(id)? else {
+            return Ok(());
+        };
+        if !v.staging.is_empty() && v.staging != target {
+            return Err(error("staging target mismatch"));
+        }
+        if !self.store.publications(id)?.is_empty() {
+            return Err(error("volume still published"));
+        }
+        unmount(&t)?;
+        if let Some(worker) = self.workers.remove(id) {
+            worker.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            worker
+                .handle
+                .join()
+                .map_err(|_| error("NBD worker panic"))?
+                .map_err(|e| error(&e))?;
+        }
+        self.store.phase(id, "Detached", "")?;
+        Ok(())
+    }
+    pub fn delete(&mut self, id: &str) -> Result<()> {
+        let path = self.volume_path(id)?;
+        if let Some(v) = self.store.get(id)? {
+            if !v.staging.is_empty()
+                || !self.store.publications(id)?.is_empty()
+                || self.workers.contains_key(id)
+            {
+                return Err(error("volume still in use"));
+            }
+            self.store.phase(id, "Deleting", "")?;
+        }
+        if path.exists() {
+            fs::remove_dir_all(path)?;
+            File::open(self.root.join("volumes"))?.sync_all()?;
+        }
+        self.store.delete(id)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn live_inflight_write_is_not_a_persistent_failure() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let kubelet = t.path().join("kubelet");
+        fs::create_dir(&kubelet)?;
+        let mut agent = Agent::open(&t.path().join("agent"), "node-a", &kubelet)?;
+        let id = "vol-health";
+        agent.store.reserve(&LocalVolume {
+            id: id.into(),
+            bytes: 8 << 20,
+            device: 0,
+            phase: "Staged".into(),
+            staging: String::new(),
+        })?;
+        let root = agent.volume_path(id)?;
+        drop(Volume::init(&root, 8 << 20)?);
+        let (tx, rx) = std::sync::mpsc::channel();
+        agent.workers.insert(
+            id.into(),
+            Worker {
+                handle: thread::spawn(move || {
+                    let _ = rx.recv();
+                    Ok(())
+                }),
+                stop: Default::default(),
+            },
+        );
+        fs::write(root.join("io-health"), b"2")?;
+        assert_eq!(agent.reconcile_volume(id, 8 << 20)?, "Staged");
+        assert_eq!(agent.store.get(id)?.unwrap().phase, "Staged");
+        fs::write(root.join("io-health"), b"1")?;
+        assert_eq!(agent.reconcile_volume(id, 8 << 20)?, "RecoveryRequired");
+        tx.send(())?;
+        agent
+            .workers
+            .remove(id)
+            .unwrap()
+            .handle
+            .join()
+            .unwrap()
+            .unwrap();
+        agent.store.phase(id, "Staged", "")?;
+        fs::write(root.join("io-health"), b"2")?;
+        assert_eq!(agent.reconcile_volume(id, 8 << 20)?, "RecoveryRequired");
+        agent.store.phase(id, "Staged", "")?;
+        fs::write(root.join("io-health"), b"0")?;
+        assert_eq!(agent.reconcile_volume(id, 8 << 20)?, "NeedsRemount");
+        Ok(())
+    }
+    #[test]
+    fn target_validation_and_agent_ownership() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let kubelet = t.path().join("kubelet");
+        fs::create_dir(&kubelet)?;
+        let root = t.path().join("agent");
+        let agent = Agent::open(&root, "node-a", &kubelet)?;
+        assert!(Agent::open(&root, "node-a", &kubelet).is_err());
+        assert!(agent.volume_path("../outside").is_err());
+        assert!(agent.target("/tmp/unknown").is_err());
+        std::os::unix::fs::symlink(t.path(), kubelet.join("escape"))?;
+        assert!(
+            agent
+                .target(kubelet.join("escape/target").to_str().unwrap())
+                .is_err()
+        );
+        assert!(
+            agent
+                .target(kubelet.join("plugins/owned").to_str().unwrap())
+                .is_ok()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[tokio::test(flavor = "current_thread")]
+    async fn replica_recovery_is_idempotent_and_never_reformats_recovered_data() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("agent");
+        let kubelet = t.path().join("kubelet");
+        fs::create_dir(&kubelet)?;
+        let mut agent = Agent::open(&root, "target", &kubelet)?;
+        fs::create_dir_all(root.join("replicas"))?;
+        let source = Volume::init(&root.join("replicas/vol-old"), 8 << 20)?;
+        source.write(0, &[42; 512]).await?;
+        let state = source.snapshot()?;
+        source.demote(true)?;
+        drop(source);
+        // Reserve metadata directly: this unit test uses no kernel NBD device.
+        agent.store.reserve(&LocalVolume {
+            id: "vol-new".into(),
+            bytes: 8 << 20,
+            device: 0,
+            phase: "Reserved".into(),
+            staging: String::new(),
+        })?;
+        let policy = crate::cluster::RecoveryPolicy {
+            source_volume: "vol-old".into(),
+            source_uid: "uid".into(),
+            minimum_checkpoint: state.checkpoint_seq,
+            writer_epoch: state.writer_epoch,
+            backend_volume_id: state.volume_id,
+            operator_fenced: true,
+            rollback_accepted: true,
+        };
+        agent.prepare_recovery("vol-new", 8 << 20, &policy)?;
+        assert_eq!(agent.store.get("vol-new")?.unwrap().phase, "Formatted");
+        let v = Volume::open(&agent.volume_path("vol-new")?)?;
+        assert_eq!(v.read(0, 512).await?, vec![42; 512]);
+        assert_eq!(v.state()?.writer_epoch, policy.writer_epoch + 1);
+        v.write(512, &[77; 512]).await?;
+        drop(v);
+        agent.prepare_recovery("vol-new", 8 << 20, &policy)?;
+        let v = Volume::open(&agent.volume_path("vol-new")?)?;
+        assert_eq!(v.read(512, 512).await?, vec![77; 512]);
+        assert_eq!(v.state()?.writer_epoch, policy.writer_epoch + 1);
+        drop(v);
+        let mut wrong = policy;
+        wrong.backend_volume_id = "different-volume".into();
+        assert!(agent.prepare_recovery("vol-new", 8 << 20, &wrong).is_err());
+        Ok(())
+    }
+}

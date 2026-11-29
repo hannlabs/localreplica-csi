@@ -1,0 +1,342 @@
+rule_files:
+- alerts.yaml
+evaluation_interval: 30s
+tests:
+- name: old complete checkpoint keeps aging despite live controller
+  interval: 1m
+  input_series:
+  - series: localreplica_volume_replica_required{job="localreplica-controller",instance="controller:9809",namespace="localreplica-system",node="node-a",volume="vol-test"}
+    values: 1x40
+  - series: localreplica_volume_replica_checkpoint_timestamp_seconds{job="localreplica-controller",instance="controller:9809",namespace="localreplica-system",node="node-a",volume="vol-test"}
+    values: 1x40
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: LocalReplicaReplicaRecoveryPointWarning
+    exp_alerts: []
+  - eval_time: 8m
+    alertname: LocalReplicaReplicaRecoveryPointWarning
+    exp_alerts:
+    - exp_labels:
+        job: localreplica-controller
+        instance: controller:9809
+        namespace: localreplica-system
+        node: node-a
+        volume: vol-test
+        severity: warning
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica remote recovery point is too old
+        description: Latest complete replica is older than 300 seconds. Actual rollback
+          exposure exceeds this value, independent of the configured replication interval.
+  - eval_time: 33m
+    alertname: LocalReplicaReplicaRecoveryPointCritical
+    exp_alerts:
+    - exp_labels:
+        job: localreplica-controller
+        instance: controller:9809
+        namespace: localreplica-system
+        node: node-a
+        volume: vol-test
+        severity: critical
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica remote recovery point is too old
+        description: Latest complete replica is older than 1800 seconds. Actual rollback
+          exposure exceeds this value, independent of the configured replication interval.
+- name: missing legacy timestamp is not fresh
+  interval: 1m
+  input_series:
+  - series: localreplica_volume_replica_required{job="localreplica-controller",instance="controller:9809",namespace="localreplica-system",node="node-a",volume="vol-test"}
+    values: 1x20
+  - series: localreplica_volume_replica_checkpoint_timestamp_seconds{job="localreplica-controller",instance="controller:9809",namespace="localreplica-system",node="node-a",volume="vol-test"}
+    values: '0x20'
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: LocalReplicaReplicaRecoveryPointUnknown
+    exp_alerts:
+    - exp_labels:
+        job: localreplica-controller
+        instance: controller:9809
+        namespace: localreplica-system
+        node: node-a
+        volume: vol-test
+        severity: critical
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica volume has no known remote recovery-point timestamp
+        description: The first complete replica may not exist, or legacy metadata
+          has no timestamp. Inspect replication; a fresh observation or acknowledgement
+          is not a fresh checkpoint.
+  - eval_time: 6m
+    alertname: LocalReplicaReplicaRecoveryPointWarning
+    exp_alerts: []
+- name: single replica and retired volumes do not page
+  interval: 1m
+  input_series:
+  - series: localreplica_volume_replica_required{job="localreplica-controller",instance="controller:9809",namespace="localreplica-system",node="node-a",volume="vol-test"}
+    values: '0x40'
+  - series: localreplica_volume_replica_checkpoint_timestamp_seconds{job="localreplica-controller",instance="controller:9809",namespace="localreplica-system",node="node-a",volume="vol-test"}
+    values: '0x40'
+  alert_rule_test:
+  - eval_time: 33m
+    alertname: LocalReplicaReplicaRecoveryPointUnknown
+    exp_alerts: []
+  - eval_time: 33m
+    alertname: LocalReplicaReplicaRecoveryPointCritical
+    exp_alerts: []
+- name: checkpoint publication recovers stale alert
+  interval: 1m
+  input_series:
+  - series: localreplica_volume_replica_required{job="localreplica-controller",instance="controller:9809",namespace="localreplica-system",node="node-a",volume="vol-test"}
+    values: 1x20
+  - series: localreplica_volume_replica_checkpoint_timestamp_seconds{job="localreplica-controller",instance="controller:9809",namespace="localreplica-system",node="node-a",volume="vol-test"}
+    values: 1x8 540+60x10
+  alert_rule_test:
+  - eval_time: 8m
+    alertname: LocalReplicaReplicaRecoveryPointWarning
+    exp_alerts:
+    - exp_labels:
+        job: localreplica-controller
+        instance: controller:9809
+        namespace: localreplica-system
+        node: node-a
+        volume: vol-test
+        severity: warning
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica remote recovery point is too old
+        description: Latest complete replica is older than 300 seconds. Actual rollback
+          exposure exceeds this value, independent of the configured replication interval.
+  - eval_time: 10m
+    alertname: LocalReplicaReplicaRecoveryPointWarning
+    exp_alerts: []
+- name: target down and recovery
+  interval: 1m
+  input_series:
+  - series: up{job="localreplica-node",instance="node-a:9808"}
+    values: 0x5 1x5
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: LocalReplicaTargetDown
+    exp_alerts:
+    - exp_labels:
+        job: localreplica-node
+        instance: node-a:9808
+        severity: critical
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica metrics target is unreachable
+        description: Inspect the Pod, node, Service endpoints and scrape connectivity.
+          Storage health is unknown, not healthy.
+  - eval_time: 7m
+    alertname: LocalReplicaTargetDown
+    exp_alerts: []
+- name: all node targets disappeared
+  interval: 1m
+  input_series: []
+  alert_rule_test:
+  - eval_time: 7m
+    alertname: LocalReplicaNodeMetricsMissing
+    exp_alerts:
+    - exp_labels:
+        role: node
+        severity: critical
+        component: localreplica-csi
+      exp_annotations:
+        summary: All LocalReplica node metrics disappeared
+        description: Verify ServiceMonitor selection, discovery, endpoints and deployment.
+          An absent target is not covered by up == 0.
+  - eval_time: 7m
+    alertname: LocalReplicaControllerMetricsMissing
+    exp_alerts:
+    - exp_labels:
+        role: controller
+        severity: critical
+        component: localreplica-csi
+      exp_annotations:
+        summary: All LocalReplica controller metrics disappeared
+        description: Verify ServiceMonitor selection, discovery, endpoints and deployment.
+          An absent target is not covered by up == 0.
+- name: cached HTTP stays up but sampler is stale
+  interval: 1m
+  input_series:
+  - series: localreplica_metrics_last_success_timestamp_seconds{job="localreplica-node",instance="node-a:9808"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: LocalReplicaCollectionStale
+    exp_alerts:
+    - exp_labels:
+        job: localreplica-node
+        instance: node-a:9808
+        severity: warning
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica inventory collection is stale
+        description: HTTP is alive but inventory collection cannot complete. Inspect
+          Kubernetes API access, agent lock contention and filesystem I/O. Cached
+          volume metrics may be stale.
+- name: collector works but reconciliation stopped
+  interval: 1m
+  input_series:
+  - series: localreplica_reconcile_last_success_timestamp_seconds{job="localreplica-node",instance="node-a:9808"}
+    values: 1x10
+  - series: localreplica_build_info{job="localreplica-node",instance="node-a:9808",role="node",version="0.1.0"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: LocalReplicaReconcileStalled
+    exp_alerts:
+    - exp_labels:
+        job: localreplica-node
+        instance: node-a:9808
+        severity: critical
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica node reconciliation has no recent successful pass
+        description: Inspect API errors, per-volume failures and blocked work. The
+          metrics collector is independent from reconciliation.
+- name: reservations consume space even when statvfs looks healthy
+  interval: 1m
+  input_series:
+  - series: localreplica_filesystem_available_bytes{node="node-a"}
+    values: 104857600x8
+  - series: localreplica_filesystem_reserved_bytes{node="node-a"}
+    values: 83886080x8
+  - series: localreplica_filesystem_size_bytes{node="node-a"}
+    values: 209715200x8
+  alert_rule_test:
+  - eval_time: 2m
+    alertname: LocalReplicaDiskSpaceCritical
+    exp_alerts:
+    - exp_labels:
+        node: node-a
+        severity: critical
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica storage filesystem is critically low
+        description: Unallocated reservations consume remaining space. New replication
+          and maintenance may be rejected; active writes can hit ENOSPC.
+  - eval_time: 2m
+    alertname: LocalReplicaDiskSpaceLow
+    exp_alerts: []
+- name: node removed from discovery but daemonset inventory knows
+  interval: 1m
+  input_series:
+  - series: kube_daemonset_status_number_available{namespace="localreplica-system",daemonset="localreplica-node"}
+    values: 1x10
+  - series: kube_daemonset_status_desired_number_scheduled{namespace="localreplica-system",daemonset="localreplica-node"}
+    values: 2x10
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: LocalReplicaNodeAgentUnavailable
+    exp_alerts:
+    - exp_labels:
+        namespace: localreplica-system
+        daemonset: localreplica-node
+        severity: critical
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica node DaemonSet is missing available agents
+        description: Requires kube-state-metrics. This catches removed discovery targets
+          that no longer produce up samples.
+- name: future checkpoint time is unreliable
+  interval: 1m
+  input_series:
+  - series: localreplica_volume_replica_required{job="localreplica-controller",instance="controller:9809",namespace="localreplica-system",node="node-a",volume="vol-test"}
+    values: 1x10
+  - series: localreplica_volume_replica_checkpoint_timestamp_seconds{job="localreplica-controller",instance="controller:9809",namespace="localreplica-system",node="node-a",volume="vol-test"}
+    values: 99999x10
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: LocalReplicaCheckpointClockSkew
+    exp_alerts:
+    - exp_labels:
+        job: localreplica-controller
+        instance: controller:9809
+        namespace: localreplica-system
+        node: node-a
+        volume: vol-test
+        severity: warning
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica checkpoint timestamp is in the future
+        description: Check node and Prometheus clock synchronization. Recovery-point
+          age is unreliable until corrected.
+- name: local phase still catches a failing volume
+  interval: 1m
+  input_series:
+  - series: localreplica_local_volume_state{job="localreplica-controller",instance="controller:9809",namespace="localreplica-system",node="node-a",volume="vol-test",phase="RecoveryRequired"}
+    values: 1x6
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: LocalReplicaVolumeUnavailable
+    exp_alerts:
+    - exp_labels:
+        namespace: localreplica-system
+        node: node-a
+        volume: vol-test
+        severity: critical
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica volume needs attention
+        description: Inspect the reported phase. NeedsRemount requires controlled
+          Pod recreation; RecoveryRequired needs explicit rollback. Do not forcibly
+          promote or clear health markers.
+- name: individual assigned node missing while another node exports
+  interval: 1m
+  input_series:
+  - series: localreplica_node_metrics_expected{job="localreplica-controller",instance="controller:9809",namespace="localreplica-system",node="node-a"}
+    values: 1x12
+  - series: localreplica_build_info{job="localreplica-node",instance="other:9808",namespace="localreplica-system",role="node",kubernetes_node="node-b"}
+    values: 1x12
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: LocalReplicaExpectedNodeMetricsMissing
+    exp_alerts:
+    - exp_labels:
+        job: localreplica-controller
+        instance: controller:9809
+        namespace: localreplica-system
+        node: node-a
+        severity: critical
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica assigned node has no metrics
+        description: The controller assigns primary or replica data to this node,
+          but its metrics disappeared. Check discovery and the agent. kubernetes_node
+          target relabeling is required.
+- name: assigned node healthy after target relabeling
+  interval: 1m
+  input_series:
+  - series: localreplica_node_metrics_expected{namespace="localreplica-system",node="node-a"}
+    values: 1x12
+  - series: localreplica_build_info{namespace="localreplica-system",role="node",kubernetes_node="node-a"}
+    values: 1x12
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: LocalReplicaExpectedNodeMetricsMissing
+    exp_alerts: []
+- name: I/O stuck while no completion samples are produced
+  interval: 1m
+  input_series:
+  - series: localreplica_operation_oldest_inflight_seconds{job="localreplica-node",instance="node-a:9808",operation="nbd_write"}
+    values: 0+60x6 0x4
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: LocalReplicaIOStalled
+    exp_alerts:
+    - exp_labels:
+        job: localreplica-node
+        instance: node-a:9808
+        operation: nbd_write
+        severity: critical
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica block request has not completed for over two minutes
+        description: A live exporter may be blocked in local I/O while HTTP and inventory
+          remain healthy. Inspect disk and kernel state; do not infer success from
+          completed-request latency.
+  - eval_time: 8m
+    alertname: LocalReplicaIOStalled
+    exp_alerts: []

@@ -1,0 +1,2 @@
+# Unified patch context lines contain significant leading spaces.
+patches/*.patch -whitespace

@@ -1,0 +1,75 @@
+# LocalReplica CSI
+
+[English](README.md) | 简体中文
+
+Kubernetes CSI storage with local I/O and asynchronous snapshot replication.
+
+面向 Linux Kubernetes 的本地存储组件：业务读写本机 qcow2 块设备，后台将完整快照异步复制到另一个节点；主节点故障后，可从最后完整副本受控恢复。
+
+**当前阶段：开发验证，尚未发布或生产就绪。** 接管允许回滚已确认但未复制的写入，需要操作者确认旧主已隔离。复制周期不等于最大数据损失时间。
+
+## 从这里开始
+
+- [安装与使用](docs/guides/kubernetes_zh.md)：节点条件、部署、双副本、故障恢复。
+- [监控与告警](docs/guides/monitoring_zh.md)：指标、抓取配置、仪表盘与必要兜底。
+- [架构](docs/architecture_zh.md)：组件职责、状态归属、数据流与失败语义。
+- [能力与限制](docs/status_zh.md)：已实现范围及对应验收证据。
+- [开发指南](CONTRIBUTING_zh.md)：构建、源码导航与验证。
+- [文档索引](docs/README_zh.md)：操作手册、协议参考和测试环境。
+- [变更记录](CHANGELOG_zh.md)：结构与行为的版本变更。
+
+## 工作方式
+
+```text
+PVC → CSI Controller → LocalReplicaVolume（Kubernetes 期望状态）
+                             ↓
+                       Node agent
+                             ↓
+Pod → ext4 → Linux NBD → 本地活动 qcow2
+                             ↓ 周期封存
+                       不可变恢复点 ──异步 TLS──→ 另一节点完整副本
+```
+
+一个 `localreplica-csi` 二进制提供 controller、node agent 和诊断 CLI。Kubernetes 保存卷的期望位置、副本策略和恢复授权；节点保存镜像、提交记录和设备清单。普通 PVC 使用不需要串联内部 CLI。
+
+支持 ext4、单节点写者、1 或 2 个数据副本。卷容量遵循 PVC 请求及格式表示范围，不设 1 GiB 产品上限。默认安装为单副本；双副本必须配置节点身份，详见安装指南。
+
+## 本地构建
+
+需要 Linux、Rust 1.94+、C 编译器、Git 和 `protoc`。首次执行 `cargo install patch-crate --version 0.1.13 --locked` 安装固定版本的准备工具；编译该工具可能需要 pkg-config 和 OpenSSL/D-Bus 开发库。Python 部署渲染需要 PyYAML。
+
+```sh
+cargo patch-crate
+cargo build --locked
+cargo run --locked -- demo /tmp/localreplica-demo-new
+```
+
+demo 在新目录内模拟两个卷，不挂载设备，不启动 Kubernetes。目录必须不存在。`cargo clean` 后需重新执行 `cargo patch-crate`；补丁维护详见依赖说明。测试与隔离 VM 验收见[开发指南](CONTRIBUTING_zh.md)。
+
+## 项目结构
+
+```text
+src/
+  engine/          卷布局、后端、持久提交、引用和空间预算
+  node/            NBD 导出与本地在线控制接口
+  replication/     检查点传输、授权接收与后台复制
+  kubernetes/      CRD、CSI、协调循环与节点设备清单
+  lib.rs           库入口与公开类型
+  main.rs          进程角色和 CLI 分派
+proto/             CSI 协议定义
+patches/           应用于官方 crate 源码的本地补丁
+deploy/           镜像与 Kubernetes 安装渲染
+tests/            跨模块回归
+tools/            隔离 VM 构建和验收工具
+docs/             使用、设计、参考与验收证据索引
+```
+
+## 验证范围
+
+当前回归覆盖卷提交恢复、复制、NBD 协议、空间预算和监控；告警通过 promtool 的规则场景验证。真实 NBD/ext4、单节点 CSI 与双节点故障场景由隔离 VM 工具复现，运行结果绑定具体二进制摘要。[测试入口](docs/testing/README_zh.md)
+
+已提供 Prometheus metrics、可选抓取与告警规则和 Grafana 仪表盘；完整故障矩阵、长稳、密钥轮换与升级迁移仍待完成；同步复制、RWX、S3、在线扩容和自动基础设施 fencing 尚未提供。[路线图](docs/roadmap_zh.md)
+
+## 许可证
+
+LocalReplica 使用 [Apache-2.0](LICENSE)。第三方依赖及本地后端补丁见 [依赖说明](docs/dependencies_zh.md)。

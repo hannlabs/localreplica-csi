@@ -1,0 +1,20 @@
+# Add this job to an in-cluster Prometheus scrape_configs when not using Operator.
+# Its service account must already permit Kubernetes endpoint discovery.
+- job_name: localreplica-discovery
+  kubernetes_sd_configs:
+  - role: endpoints
+    namespaces:
+      names: [localreplica-system]
+  relabel_configs:
+  - source_labels: [__meta_kubernetes_service_name]
+    action: keep
+    regex: localreplica-(node|controller)-metrics
+  - source_labels: [__meta_kubernetes_endpoint_port_name]
+    action: keep
+    regex: metrics
+  - source_labels: [__meta_kubernetes_service_label_app]
+    target_label: job
+  - source_labels: [__meta_kubernetes_namespace]
+    target_label: namespace
+  - source_labels: [__meta_kubernetes_pod_node_name]
+    target_label: kubernetes_node

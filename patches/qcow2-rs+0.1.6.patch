@@ -1,0 +1,37 @@
+diff --git a/src/cache.rs b/src/cache.rs
+--- a/src/cache.rs
++++ b/src/cache.rs
+@@ -113,6 +113,14 @@
+         } else {
+             None
+         }
++    }
++
++    // Only for a consumed device with no in-flight I/O. No disk writes.
++    pub(crate) fn discard(&mut self) {
++        let r = self.rmap.get_mut().unwrap_or_else(|e| e.into_inner());
++        let w = self.wmap.get_mut().unwrap_or_else(|e| e.into_inner());
++        for entry in r.values().chain(w.values()) { entry.set_dirty(false); }
++        r.clear(); w.clear();
+     }
+ 
+     pub(crate) fn is_empty(&self) -> bool {
+diff --git a/src/dev.rs b/src/dev.rs
+--- a/src/dev.rs
++++ b/src/dev.rs
+@@ -400,6 +400,15 @@
+     file: T,
+     backing_file: Option<Box<Qcow2Dev<T>>>,
+     pub info: Qcow2Info,
++}
++
++impl<T> Qcow2Dev<T> {
++    /// Consume a failed, quiescent device without flushing uncertain metadata.
++    pub fn abort(mut self) {
++        self.l2cache.discard();
++        self.refblock_cache.discard();
++        if let Some(backing) = self.backing_file.take() { (*backing).abort(); }
++    }
+ }
+ 
+ impl<T> std::fmt::Debug for Qcow2Dev<T> {
