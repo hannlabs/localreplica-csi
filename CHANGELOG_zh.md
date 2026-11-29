@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- 新增 GitHub Actions CI：PR/merge queue 运行 Rust、文档、规则和三类隔离 VM E2E；master 发布 `master` 镜像，SemVer tag 发布版本与 `latest`。
+- 新增分离的 GitHub Actions 测试与发布 workflow：PR/merge queue 运行 Rust、文档、规则和三类隔离 VM E2E；发布 workflow 只在 master/tag 测试成功后发布镜像。
 
 
 

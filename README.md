@@ -74,7 +74,7 @@ Prometheus metrics, optional scrape configuration and alert rules, and a Grafana
 
 ## GitHub Actions and image publishing
 
-Pull requests and merge queue entries run Rust, documentation, and Prometheus checks, plus the existing VM-based single-node CSI, two-node recovery, and low-level fault E2E suites. A required-check gate passes only when every suite succeeds. GitHub runners use QEMU TCG and do not require KVM; because the runner host kernel differs from local systems, the tests boot a guest kernel and modules obtained from Ubuntu packages.
+Testing and publishing are separate workflows: `tests.yml` validates pull requests and merge queue entries with Rust, documentation, Prometheus checks, and isolated VM E2E suites. The required-check gate passes only when all suites succeed. `publish.yml` listens for successful master/tag push test runs and checks out the exact tested commit before publishing. GitHub runners use QEMU TCG without KVM; their guest kernel comes from Ubuntu packages and may differ from local environments.
 
 Pushes to `master` publish `ghcr.io/<owner>/localreplica-csi:master`. A `vMAJOR.MINOR.PATCH` tag publishes both the matching version tag and `latest`, after the same E2E gate. Reports and serial logs are retained as seven-day Actions artifacts. See the [CI guide](docs/testing/ci_zh.md).
 

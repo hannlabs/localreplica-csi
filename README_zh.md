@@ -82,6 +82,6 @@ LocalReplica 使用 [Apache-2.0](LICENSE)。第三方依赖及本地后端补丁
 
 ## GitHub Actions 与镜像
 
-`.github/workflows/ci.yml` 在 Pull Request 和 merge queue 中运行 Rust、文档、Prometheus 规则测试，以及隔离 VM 的单节点 CSI、双节点恢复和底层故障验收。PR 必需检查汇总要求所有工作通过。
+测试与发布分属 `.github/workflows/tests.yml` 和 `.github/workflows/publish.yml`。Pull Request 与 merge queue 只运行前者，执行 Rust、文档、Prometheus 规则检查及隔离 VM E2E；PR 必需检查汇总要求全部通过。后者仅在对应的 master/tag push 测试 workflow 成功后发布，并 checkout 已测试的精确提交。
 
 推送 `master` 时发布 `ghcr.io/<owner>/localreplica-csi:master`；推送 `vMAJOR.MINOR.PATCH` 版本 tag 时发布对应 tag 和 `latest`。发布前同样要求 CI 与全部 E2E 通过。镜像限 `linux/amd64`；CI 使用 QEMU TCG，不依赖 KVM。报告和串口日志作为短期 Actions artifact 保存。更详细的 workflow 说明见 [CI 指南](docs/testing/ci_zh.md)。

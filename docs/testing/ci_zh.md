@@ -1,12 +1,13 @@
 # GitHub Actions CI 与发布
 
-工作流位于 `.github/workflows/ci.yml`。它复用仓库现有的 VM 启动、安装清单渲染、PVC 生命周期及故障场景；CI 只负责准备 runner 资产并调用原工具。
+测试工作流位于 `.github/workflows/tests.yml`，镜像发布工作流位于 `.github/workflows/publish.yml`。测试 workflow 复用仓库现有的 VM 启动、安装清单渲染、PVC 生命周期及故障场景；发布 workflow 只在对应 Tests workflow 成功后构建并推镜像。
 
 ## 触发与门禁
 
 - `pull_request`、`merge_group`：Rust fmt/clippy/test、文档链接、Prometheus 规则和三套 E2E。
-- `push` 到 `master`：跑完相同门禁后发布 GHCR master 镜像。
-- `vMAJOR.MINOR.PATCH` tag：跑完相同门禁后发布版本 tag 与 `latest`。
+- Tests workflow 在 `master` 与 `v*` tag 的 push 上运行完整验证。
+- workflow 显示名称为 `Tests`；发布 workflow 通过 `workflow_run` 订阅此名称，只有成功结论才进入发布判断。
+- 独立 Publish images workflow 监听 Tests 完成事件，只接受成功的 push run；master 发布 `master`，`vMAJOR.MINOR.PATCH` 发布版本 tag 与 `latest`。它 checkout 的是已通过测试的精确 commit SHA。
 - `workflow_dispatch`：手动验证，不发布镜像。
 
 `PR required checks` 汇总 job 只有在所有检查与 E2E job 成功时才通过。仓库保护规则应把 workflow 的 **PR required checks** job 配为必需状态检查；具体 check 名称以 GitHub Actions 页面显示为准。
@@ -31,7 +32,7 @@ PR 和 merge queue 对每个提交并行运行：
 - SemVer tag `v1.2.3`：`ghcr.io/<owner>/localreplica-csi:v1.2.3` 和 `:latest`
 - 非 SemVer `v*` tag 会拒绝发布。
 
-工作流使用 `GITHUB_TOKEN` 与 `packages: write`，不需要长期 PAT。GHCR package 首次发布后的公开/私有可见性按组织设置处理；工作流不自动公开 package。镜像只构建 `linux/amd64`。
+发布 workflow 使用 `GITHUB_TOKEN` 与 `packages: write`，不需要长期 PAT。GHCR package 首次发布后的公开/私有可见性按组织设置处理；工作流不自动公开 package。镜像只构建 `linux/amd64`。
 
 ## 本地复用
 
