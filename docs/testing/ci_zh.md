@@ -8,6 +8,7 @@
 - Tests workflow 在 `master` 与 `v*` tag 的 push 上运行完整验证。
 - workflow 显示名称为 `Tests`；发布 workflow 通过 `workflow_run` 订阅此名称，只有成功结论才进入发布判断。
 - 独立 Publish images workflow 监听 Tests 完成事件，只接受成功的 push run；master 发布 `master`，`vMAJOR.MINOR.PATCH` 发布版本 tag 与 `latest`。它 checkout 的是已通过测试的精确 commit SHA。
+- Publish images 也支持手动触发：必须从 `master` 分支运行并勾选 `confirm_publish`。这会跳过 E2E 并发布手动运行所选的当前 master HEAD，仅用于用户明确接受快速发布的情况；其它分支或未勾选确认都会跳过发布。
 - `workflow_dispatch`：手动验证，不发布镜像。
 
 `PR required checks` 汇总 job 只有在所有检查与 E2E job 成功时才通过。仓库保护规则应把 workflow 的 **PR required checks** job 配为必需状态检查；具体 check 名称以 GitHub Actions 页面显示为准。

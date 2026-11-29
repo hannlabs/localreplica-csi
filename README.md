@@ -76,7 +76,7 @@ Prometheus metrics, optional scrape configuration and alert rules, and a Grafana
 
 Testing and publishing are separate workflows: `tests.yml` validates pull requests and merge queue entries with Rust, documentation, Prometheus checks, and isolated VM E2E suites. The required-check gate passes only when all suites succeed. `publish.yml` listens for successful master/tag push test runs and checks out the exact tested commit before publishing. GitHub runners use QEMU TCG without KVM; their guest kernel comes from Ubuntu packages and may differ from local environments.
 
-Pushes to `master` publish `ghcr.io/<owner>/localreplica-csi:master`. A `vMAJOR.MINOR.PATCH` tag publishes both the matching version tag and `latest`, after the same E2E gate. Reports and serial logs are retained as seven-day Actions artifacts. See the [CI guide](docs/testing/ci_zh.md).
+A confirmed manual run of the Publish images workflow from `master` can publish the current master image without E2E; regular pushes still wait for all test suites. Pushes to `master` publish `ghcr.io/<owner>/localreplica-csi:master`. A `vMAJOR.MINOR.PATCH` tag publishes both the matching version tag and `latest`, after the same E2E gate. Reports and serial logs are retained as seven-day Actions artifacts. See the [CI guide](docs/testing/ci_zh.md).
 
 ## License
 
