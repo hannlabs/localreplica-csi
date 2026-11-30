@@ -28,7 +28,10 @@ impl Driver {
         Self {
             node: String::new(),
             client: client.clone(),
-            volumes: Api::namespaced(client, NAMESPACE),
+            volumes: Api::namespaced(
+                client,
+                &std::env::var("LOCALREPLICA_NAMESPACE").unwrap_or_else(|_| NAMESPACE.into()),
+            ),
             agent: None,
             controller: true,
         }
@@ -37,7 +40,10 @@ impl Driver {
         Self {
             node: agent.node.clone(),
             client: client.clone(),
-            volumes: Api::namespaced(client, NAMESPACE),
+            volumes: Api::namespaced(
+                client,
+                &std::env::var("LOCALREPLICA_NAMESPACE").unwrap_or_else(|_| NAMESPACE.into()),
+            ),
             agent: Some(Arc::new(Mutex::new(agent))),
             controller: false,
         }

@@ -104,6 +104,9 @@ spec:
         imagePullPolicy: IfNotPresent
         args: [controller, /csi/csi.sock]
         env:
+        - name: LOCALREPLICA_NAMESPACE
+          valueFrom:
+            fieldRef: {fieldPath: metadata.namespace}
         - {name: LOCALREPLICA_METRICS_LISTEN, value: "0.0.0.0:9809"}
         ports:
         - {name: metrics, containerPort: 9809}
@@ -142,6 +145,9 @@ spec:
         ports:
         - {name: metrics, containerPort: 9808}
         env:
+        - name: LOCALREPLICA_NAMESPACE
+          valueFrom:
+            fieldRef: {fieldPath: metadata.namespace}
         - {name: LOCALREPLICA_METRICS_LISTEN, value: "0.0.0.0:9808"}
         - name: NODE_NAME
           valueFrom:

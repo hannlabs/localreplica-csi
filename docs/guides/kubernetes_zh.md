@@ -9,6 +9,7 @@
 每个节点的内核需加载 NBD 并提供足够设备（例如 `nbds_max=64 max_part=0`）。
 节点服务使用 privileged、/dev 和 kubelet 的双向挂载传播；节点数据目录默认 /var/lib/localreplica。
 节点名和 InternalIP 必须稳定且互相可达；双副本要求 TCP 7443 可达。
+部署清单通过 Downward API 的 `LOCALREPLICA_NAMESPACE` 指定卷声明所在 namespace；未配置时默认 `localreplica-system`。
 controller 仅一个副本，当前不广告横向扩容或自动分区接管。
 
 ## 构建与渲染
