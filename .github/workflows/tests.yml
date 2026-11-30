@@ -29,7 +29,9 @@ jobs:
           cargo patch-crate
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      # Crash tests exec subprocesses while other tests hold volume file locks.
+      # Serialize the harness to avoid transient inherited-lock contention at fork.
+      - run: cargo test --locked -- --test-threads=1
       - run: python3 tools/check-docs.py
       - name: Prometheus rule scenarios
         run: |
