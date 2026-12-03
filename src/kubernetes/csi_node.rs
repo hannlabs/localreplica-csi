@@ -31,6 +31,7 @@ impl node_server::Node for Driver {
             return Err(Status::failed_precondition("wrong node or deleting volume"));
         }
         self.validate_recovery(&v).await?;
+        self.renew_writer_lease(&v).await?;
         let id = r.volume_id.clone();
         self.local(move |a| {
             if let Some(recovery) = v.spec.recovery.as_ref() {
@@ -70,6 +71,19 @@ impl node_server::Node for Driver {
                 .as_ref()
                 .ok_or_else(|| Status::invalid_argument("missing capability"))?,
         )?;
+        if !crate::cluster::valid_id(&r.volume_id) {
+            return Err(Status::invalid_argument("invalid volume id"));
+        }
+        let v = self
+            .volumes
+            .get(&r.volume_id)
+            .await
+            .map_err(crate::driver::internal)?;
+        if v.spec.node_id != self.node || v.spec.delete_requested || v.spec.retired_by.is_some() {
+            return Err(Status::failed_precondition("writer ownership changed"));
+        }
+        self.validate_recovery(&v).await?;
+        self.renew_writer_lease(&v).await?;
         self.local(move |a| {
             a.publish(
                 &r.volume_id,

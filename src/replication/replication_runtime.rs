@@ -62,7 +62,12 @@ impl Runtime {
             .replica
             .as_ref()
             .ok_or_else(|| error("replica policy missing"))?;
-        let root = self.target(id)?;
+        let root = if volume.spec.failover.is_some() {
+            self.replica_root
+                .join(format!("{id}-epoch-{}", volume.spec.writer_epoch))
+        } else {
+            self.target(id)?
+        };
         let deleting = volume.spec.delete_requested || volume.metadata.deletion_timestamp.is_some();
         if deleting && volume.status.as_ref().is_none_or(|s| s.phase != "Deleted") {
             return Ok(ReplicaStatus {
@@ -80,12 +85,19 @@ impl Runtime {
                 ..Default::default()
             });
         }
-        let frozen = volume.spec.retired_by.is_some();
+        let frozen = volume.spec.retired_by.is_some()
+            || volume
+                .status
+                .as_ref()
+                .and_then(|s| s.failover.as_ref())
+                .is_some_and(|f| {
+                    f.phase == "Freezing" && f.source_epoch == volume.spec.writer_epoch
+                });
         if frozen {
             self.receiver.freeze(id)?;
         } else {
             self.receiver
-                .authorize(id, &root, &policy.primary_certificate_sha256)?;
+                .authorize_generation(id, &root, &policy.primary_certificate_sha256)?;
         }
         let path = root.join("state.json");
         if !path.exists() {
@@ -95,7 +107,13 @@ impl Runtime {
                 ..Default::default()
             });
         }
-        let state: State = serde_json::from_slice(&std::fs::read(path)?)?;
+        // Taking the volume lock checks for a complete, quiescent on-disk state.
+        let state = crate::Volume::open(&root)?.state()?;
+        if state.writer_epoch != volume.spec.writer_epoch {
+            return Err(error(
+                "replica writer epoch does not match desired generation",
+            ));
+        }
         Ok(ReplicaStatus {
             node_id: policy.node_id.clone(),
             phase: if frozen {

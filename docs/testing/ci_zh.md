@@ -52,3 +52,5 @@ bash tools/ci/run-e2e.sh single /tmp/localreplica-vm-assets /tmp/localreplica-e2
 `prepare-vm.sh` 从 runner 的 apt 源解包 guest kernel/modules，使用 TCG，无需特权容器、host k3s 或宿主 NBD。测试输出目录必须全新。
 
 在同一套工作流改动中，本地已对三条 suite 执行 VM 资产准备路径：单节点、双节点 `--prepare-only` 和 fault-initramfs 构建均通过。CI 上的实际 k3s 启动、GHCR 权限和镜像拉取结果只能由 GitHub Actions 首次运行确认；本地检查不会伪造这些远端执行结果。
+
+新增 `failover` 双 QEMU 场景，与本地 `bash tools/ci/run-e2e.sh failover ASSETS OUTPUT` 共用入口。旧 VM 继续运行，仅断开网卡；短暂异常不接管，持续 NotReady/Unknown 达到配置超时且 Lease 过期后自动交接，再核对同 PVC/PV/volumeHandle、校验和和旧节点返回后的副本重建。Rust HTTP fixture 覆盖中途重启、CAS 竞态、超时取消及第二次接管。

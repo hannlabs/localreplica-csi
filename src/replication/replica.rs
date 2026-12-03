@@ -91,6 +91,18 @@ impl Receiver {
         );
         Ok(())
     }
+    pub fn authorize_generation(&self, id: &str, root: &Path, fingerprint: &str) -> Result<()> {
+        let changed = self
+            .allowed
+            .lock()
+            .map_err(|_| error("replica authority poisoned"))?
+            .get(id)
+            .is_some_and(|a| a.root != root || a.fingerprint != fingerprint);
+        if changed {
+            self.freeze(id)?;
+        }
+        self.authorize(id, root, fingerprint)
+    }
     pub fn freeze(&self, id: &str) -> Result<()> {
         let authority = self
             .allowed

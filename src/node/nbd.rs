@@ -30,7 +30,27 @@ fn bounds(off: u64, len: usize, size: u64) -> bool {
 }
 /// Serialized requests; successful writes are always persisted, including FUA.
 /// Holds the volume lock until the session ends, preventing snapshot/mutation races.
-pub async fn serve(mut socket: UnixStream, volume: Volume) -> io::Result<()> {
+pub async fn serve(socket: UnixStream, volume: Volume) -> io::Result<()> {
+    serve_with_lease(socket, volume, None).await
+}
+
+pub async fn serve_fenced(
+    socket: UnixStream,
+    volume: Volume,
+    lease: Arc<crate::kubernetes::writer_lease::WriterLease>,
+) -> io::Result<()> {
+    serve_with_lease(socket, volume, Some(lease)).await
+}
+
+async fn serve_with_lease(
+    mut socket: UnixStream,
+    volume: Volume,
+    lease: Option<Arc<crate::kubernetes::writer_lease::WriterLease>>,
+) -> io::Result<()> {
+    if lease.is_some() {
+        socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(1)))?;
+    }
     // Allocate the failure record before accepting I/O, so ENOSPC can still
     // overwrite it without needing another data block or directory entry.
     let health_path = volume.root.join("io-health");
@@ -68,13 +88,22 @@ pub async fn serve(mut socket: UnixStream, volume: Volume) -> io::Result<()> {
                 },
             ];
             // SAFETY: valid initialized array of two pollfd entries, borrowed for this call.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, if lease.is_some() { 200 } else { -1 }) };
             if rc < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
                 return Err(e);
+            }
+            if lease.as_ref().is_some_and(|l| !l.valid()) {
+                // A missing API renewal is a terminal self-fence. Close the
+                // userspace socket so the kernel NBD device fails outstanding
+                // and future I/O; never keep serving from a stale writer.
+                return Err(failure("writer lease expired; exporter self-fenced"));
+            }
+            if rc == 0 {
+                continue;
             }
             if fds[1].revents & libc::POLLIN != 0 {
                 let (mut client, _) = control.socket.accept()?;
@@ -178,6 +207,7 @@ pub async fn serve(mut socket: UnixStream, volume: Volume) -> io::Result<()> {
             if op == 1 {
                 socket.read_exact(&mut buf)?;
             }
+            if lease.as_ref().is_some_and(|l| !l.valid()) { return Err(failure("writer lease expired before I/O")); }
             if op == 2 {
                 if flags != 0 || len != 0 {
                     return Err(failure("invalid disconnect"));
@@ -247,6 +277,12 @@ pub async fn serve(mut socket: UnixStream, volume: Volume) -> io::Result<()> {
                         health.sync_all()?;
                     }
                 }
+                if lease.as_ref().is_some_and(|l| !l.valid()) {
+                    errno = libc::EIO as u32;
+                    backend_failed = true;
+                    std::os::unix::fs::FileExt::write_all_at(&health, b"1", 0)?;
+                    health.sync_all()?;
+                }
             }
             metric.finish(errno==0);
             if errno==0 {match op {0=>crate::metrics::increment("localreplica_nbd_read_bytes_total",len as u64),1|6=>crate::metrics::increment("localreplica_nbd_written_bytes_total",len as u64),_=>{}}}
@@ -262,6 +298,9 @@ pub async fn serve(mut socket: UnixStream, volume: Volume) -> io::Result<()> {
         }
     }
     .await;
+    if lease.as_ref().is_some_and(|l| !l.valid()) {
+        backend_failed = true;
+    }
     if backend_failed {
         // The backend consumes its cache without writing uncertain metadata.
         drop(disk);
@@ -318,6 +357,24 @@ pub fn attach(root: &Path, device: &Path) -> Result<()> {
 }
 /// Node-agent owned session with an independent stop signal.
 pub fn attach_managed(root: &Path, device: &Path, stop: Arc<AtomicBool>) -> Result<()> {
+    attach_managed_inner(root, device, stop, None)
+}
+
+pub fn attach_managed_fenced(
+    root: &Path,
+    device: &Path,
+    stop: Arc<AtomicBool>,
+    lease: Arc<crate::kubernetes::writer_lease::WriterLease>,
+) -> Result<()> {
+    attach_managed_inner(root, device, stop, Some(lease))
+}
+
+fn attach_managed_inner(
+    root: &Path,
+    device: &Path,
+    stop: Arc<AtomicBool>,
+    lease: Option<Arc<crate::kubernetes::writer_lease::WriterLease>>,
+) -> Result<()> {
     let volume = Volume::open(root)?;
     let state = volume.state()?;
     volume.active(&state)?;
@@ -365,7 +422,12 @@ pub fn attach_managed(root: &Path, device: &Path, stop: Arc<AtomicBool>) -> Resu
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .map_err(failure)?;
-            rt.block_on(serve(server, volume))
+            rt.block_on(async move {
+                match lease {
+                    Some(lease) => serve_fenced(server, volume, lease).await,
+                    None => serve(server, volume).await,
+                }
+            })
         });
         println!(
             "{}",

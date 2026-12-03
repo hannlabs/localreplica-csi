@@ -71,7 +71,10 @@ impl Driver {
         let Some(policy) = volume.spec.recovery.clone() else {
             return Ok(());
         };
-        if !policy.operator_fenced || !policy.rollback_accepted {
+        let same_volume = volume.metadata.name.as_deref() == Some(policy.source_volume.as_str());
+        if !(policy.operator_fenced || (same_volume && policy.node_abandonment_accepted))
+            || !policy.rollback_accepted
+        {
             return Err(Status::failed_precondition(
                 "explicit fencing and rollback acknowledgements are required",
             ));
@@ -81,6 +84,55 @@ impl Driver {
             .name
             .clone()
             .ok_or_else(|| Status::invalid_argument("missing recovery id"))?;
+        if policy.source_volume == id {
+            let valid = volume.metadata.uid.as_deref() == Some(&policy.source_uid)
+                && policy.target_node == self.node
+                && policy.target_epoch == volume.spec.writer_epoch
+                && volume.spec.node_id == self.node
+                && !policy.fence_lease_resource_version.is_empty()
+                && volume
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.failover.as_ref())
+                    .is_some_and(|s| {
+                        s.source_epoch == policy.writer_epoch
+                            && s.handoff_id
+                                == format!("{}:{}", policy.source_uid, policy.writer_epoch)
+                            && s.to_node == self.node
+                            && s.from_node != self.node
+                            && matches!(
+                                s.phase.as_str(),
+                                "Freezing" | "Recovering" | "Rebuilding" | "Complete"
+                            )
+                    });
+            let namespace =
+                std::env::var("LOCALREPLICA_NAMESPACE").unwrap_or_else(|_| NAMESPACE.into());
+            let leases = Api::<k8s_openapi::api::coordination::v1::Lease>::namespaced(
+                self.client.clone(),
+                &namespace,
+            );
+            let lease = leases
+                .get_opt(&crate::kubernetes::lease_api::name(&id))
+                .await
+                .map_err(internal)?;
+            let holder = lease
+                .as_ref()
+                .and_then(crate::kubernetes::lease_api::holder);
+            let allowed = holder
+                == Some(crate::kubernetes::lease_api::fenced(policy.writer_epoch).as_str())
+                || holder
+                    == Some(
+                        crate::kubernetes::lease_api::identity(&self.node, policy.target_epoch)
+                            .as_str(),
+                    );
+            return if valid && allowed {
+                Ok(())
+            } else {
+                Err(Status::failed_precondition(
+                    "same-volume recovery is not fenced or assigned to this node",
+                ))
+            };
+        }
         let local_id = id.clone();
         if self
             .local(move |a| {
@@ -121,6 +173,60 @@ impl Driver {
         }
         Ok(())
     }
+    pub async fn renew_writer_lease(&self, volume: &LocalReplicaVolume) -> Result<(), Status> {
+        let Some(policy) = volume
+            .spec
+            .failover
+            .as_ref()
+            .filter(|p| p.mode == "Automatic")
+        else {
+            return Ok(());
+        };
+        if volume.spec.node_id != self.node {
+            return Ok(());
+        }
+        let id = volume
+            .metadata
+            .name
+            .as_deref()
+            .ok_or_else(|| Status::invalid_argument("volume name missing"))?;
+        let leases = Api::<k8s_openapi::api::coordination::v1::Lease>::namespaced(
+            self.client.clone(),
+            &std::env::var("LOCALREPLICA_NAMESPACE").unwrap_or_else(|_| NAMESPACE.into()),
+        );
+        self.validate_recovery(volume).await?;
+        let deadline = crate::kubernetes::writer_lease::boottime_ns()
+            .saturating_add(policy.lease_duration_seconds as u64 * 1_000_000_000);
+        crate::kubernetes::lease_api::renew(
+            &leases,
+            id,
+            &self.node,
+            volume.spec.writer_epoch,
+            policy.lease_duration_seconds,
+            volume
+                .spec
+                .recovery
+                .as_ref()
+                .filter(|r| r.source_volume == id)
+                .map(|r| r.writer_epoch),
+            volume.metadata.uid.as_deref(),
+        )
+        .await
+        .map_err(Status::failed_precondition)?;
+        let volume_id = id.to_owned();
+        if crate::kubernetes::writer_lease::boottime_ns() >= deadline {
+            return Err(Status::unavailable(
+                "writer renewal response arrived after deadline",
+            ));
+        }
+        self.local(move |agent| {
+            agent
+                .renew_writer_lease(&volume_id, deadline)
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+        Ok(())
+    }
     pub async fn reconcile(self) {
         use kube::api::{ListParams, Patch, PatchParams};
         let mut replication = match std::env::var_os("LOCALREPLICA_TLS_DIR") {
@@ -154,7 +260,48 @@ impl Driver {
                         let Some(id) = volume.metadata.name.clone() else {
                             continue;
                         };
+                        let owns_writer = volume.spec.node_id == self.node;
+                        if owns_writer && let Err(e) = self.renew_writer_lease(&volume).await {
+                            reconcile_metric.finish(false);
+                            eprintln!("writer lease {id}: {e}");
+                            continue;
+                        }
+                        if !owns_writer {
+                            let fenced_id = id.clone();
+                            let _ = self
+                                .local(move |agent| {
+                                    agent.request_writer_fence(&fenced_id);
+                                    Ok(())
+                                })
+                                .await;
+                            if volume
+                                .spec
+                                .recovery
+                                .as_ref()
+                                .is_some_and(|r| r.source_volume == id)
+                            {
+                                let retire_id = id.clone();
+                                if let Err(e) = self
+                                    .local(move |agent| {
+                                        agent
+                                            .quarantine_writer(&retire_id)
+                                            .map_err(|e| e.to_string())
+                                    })
+                                    .await
+                                {
+                                    eprintln!(
+                                        "volume {id}: old local writer cleanup is waiting: {e}"
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
                         if let Some(runtime) = replication.as_mut() {
+                            if owns_writer {
+                                runtime.receiver.freeze(&id).unwrap_or_else(|e| {
+                                    eprintln!("revoke former follower {id}: {e}")
+                                });
+                            }
                             if volume
                                 .spec
                                 .replica
@@ -170,7 +317,7 @@ impl Driver {
                                     Ok(state) => {
                                         if volume.status.as_ref().and_then(|s| s.replica.as_ref())
                                             != Some(&state)
-                                            && let Err(e)=self.volumes.patch_status(&id,&PatchParams::default(),&Patch::Merge(serde_json::json!({"status":{"replica":state}}))).await {reconcile_metric.finish(false);eprintln!("replica {id} status: {e}");}
+                                            && let Err(e)=self.volumes.patch_status(&id,&PatchParams::default(),&Patch::Merge(serde_json::json!({"metadata":{"resourceVersion":volume.metadata.resource_version},"status":{"replica":state}}))).await {reconcile_metric.finish(false);eprintln!("replica {id} status: {e}");}
                                     }
                                     Err(e) => {
                                         reconcile_metric.finish(false);
@@ -242,7 +389,7 @@ impl Driver {
                                 }
                             }
                         }
-                        if volume.spec.node_id != self.node {
+                        if !owns_writer {
                             continue;
                         }
                         let Some(id) = volume.metadata.name.clone() else {
@@ -256,6 +403,7 @@ impl Driver {
                         let task_id = id.clone();
                         let mut spec = volume.spec.clone();
                         spec.delete_requested |= volume.metadata.deletion_timestamp.is_some();
+                        let failover_recovery = spec.recovery.clone();
                         let phase = self
                             .local(move |agent| {
                                 if spec.delete_requested {
@@ -265,7 +413,7 @@ impl Driver {
                                         .map_err(|e| e.to_string())
                                 } else if spec.retired_by.is_some() {
                                     agent.retire(&task_id).map_err(|e| e.to_string())
-                                } else if let Some(recovery) = spec.recovery.as_ref() {
+                                } else if let Some(recovery) = failover_recovery.as_ref() {
                                     agent
                                         .prepare_recovery(&task_id, spec.size_bytes, recovery)
                                         .and_then(|_| {
@@ -291,6 +439,7 @@ impl Driver {
                             reason,
                             observed_node: self.node.clone(),
                             replica: volume.status.as_ref().and_then(|s| s.replica.clone()),
+                            failover: volume.status.as_ref().and_then(|s| s.failover.clone()),
                         };
                         if desired.phase == "Deleted"
                             && volume.spec.replica.as_ref().is_none_or(|_| {
@@ -316,7 +465,7 @@ impl Driver {
                                 .patch_status(
                                     &id,
                                     &PatchParams::default(),
-                                    &Patch::Merge(serde_json::json!({"status":{"phase":desired.phase,"reason":desired.reason,"observed_node":desired.observed_node}})),
+                                    &Patch::Merge(serde_json::json!({"metadata":{"resourceVersion":volume.metadata.resource_version},"status":{"phase":desired.phase,"reason":desired.reason,"observed_node":desired.observed_node}})),
                                 )
                                 .await
                         {

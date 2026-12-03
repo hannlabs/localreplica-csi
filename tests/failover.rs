@@ -1,0 +1,473 @@
+//! Integration tests execute the real coordinator/Lease API against a small
+//! Kubernetes HTTP fixture. No cloud resources or host block devices are used.
+use localreplica_csi::{cluster::LocalReplicaVolume, driver::Driver, kubernetes::lease_api};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
+const NS: &str = "localreplica-system";
+const CR: &str = "/apis/storage.localreplica.hann.in/v1alpha1/namespaces/localreplica-system/localreplicavolumes/vol-test";
+const LEASE: &str =
+    "/apis/coordination.k8s.io/v1/namespaces/localreplica-system/leases/writer-vol-test";
+const PODS: &str = "/api/v1/namespaces/app/pods";
+fn merge(dst: &mut Value, patch: &Value) {
+    if let Some(fields) = patch.as_object() {
+        if !dst.is_object() {
+            *dst = json!({});
+        }
+        for (k, v) in fields {
+            if v.is_null() {
+                dst.as_object_mut().unwrap().remove(k);
+            } else {
+                merge(&mut dst[k], v);
+            }
+        }
+    } else {
+        *dst = patch.clone();
+    }
+}
+struct ApiServer {
+    address: String,
+    objects: Arc<Mutex<BTreeMap<String, Value>>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl ApiServer {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let objects = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
+        let data = objects.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = stop.clone();
+        let worker = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut stream = incoming.unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let words: Vec<_> = line.split_whitespace().collect();
+                if words.len() < 2 {
+                    continue;
+                }
+                let method = words[0].to_owned();
+                let path = words[1].split('?').next().unwrap().to_owned();
+                let mut size = 0;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        size = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                let patch: Value = if size > 0 {
+                    serde_json::from_slice(&body).unwrap()
+                } else {
+                    Value::Null
+                };
+                let mut objects = data.lock().unwrap();
+                let mut code = 200;
+                let response = if method == "GET" && path == PODS {
+                    json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":objects.iter().filter(|(k,_)|k.starts_with(&format!("{PODS}/"))).map(|(_,v)|v).collect::<Vec<_>>()})
+                } else if method == "GET" {
+                    objects.get(&path).cloned().unwrap_or_else(||{code=404;json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","message":"not found","code":404})})
+                } else if method == "PATCH" {
+                    let key = path.strip_suffix("/status").unwrap_or(&path).to_owned();
+                    let object = objects.get_mut(&key).unwrap();
+                    if patch["metadata"]["resourceVersion"] != object["metadata"]["resourceVersion"]
+                    {
+                        code = 409;
+                        json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","message":"RV changed","code":409})
+                    } else {
+                        let next = object["metadata"]["resourceVersion"]
+                            .as_str()
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap()
+                            + 1;
+                        merge(object, &patch);
+                        object["metadata"]["resourceVersion"] = next.to_string().into();
+                        object.clone()
+                    }
+                } else if method == "DELETE" {
+                    let object = objects.get(&path).unwrap();
+                    assert_eq!(patch["preconditions"]["uid"], object["metadata"]["uid"]);
+                    objects.remove(&path);
+                    json!({"apiVersion":"v1","kind":"Status","status":"Success","code":200})
+                } else {
+                    panic!("unexpected HTTP request {method} {path}")
+                };
+                let body = serde_json::to_vec(&response).unwrap();
+                write!(stream,"HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        Self {
+            address,
+            objects,
+            stop,
+            worker: Some(worker),
+        }
+    }
+    fn set(&self, path: &str, v: Value) {
+        self.objects.lock().unwrap().insert(path.into(), v);
+    }
+    fn get(&self, path: &str) -> Value {
+        self.objects.lock().unwrap()[path].clone()
+    }
+    fn edit(&self, path: &str, patch: Value) {
+        let mut objects = self.objects.lock().unwrap();
+        let v = objects.get_mut(path).unwrap();
+        let rv = v["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            + 1;
+        merge(v, &patch);
+        v["metadata"]["resourceVersion"] = rv.to_string().into();
+    }
+    fn volume(&self) -> LocalReplicaVolume {
+        serde_json::from_value(self.get(CR)).unwrap()
+    }
+    fn client(&self) -> kube::Client {
+        kube::Client::try_from(kube::Config::new(
+            format!("http://{}", self.address).parse().unwrap(),
+        ))
+        .unwrap()
+    }
+}
+impl Drop for ApiServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(&self.address);
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+struct Environment(Vec<(&'static str, Option<std::ffi::OsString>)>);
+impl Environment {
+    fn new() -> Self {
+        Self(
+            ["LOCALREPLICA_TLS_DIR", "LOCALREPLICA_NAMESPACE"]
+                .into_iter()
+                .map(|k| (k, std::env::var_os(k)))
+                .collect(),
+        )
+    }
+    fn set(&self, key: &str, value: impl AsRef<std::ffi::OsStr>) {
+        unsafe {
+            std::env::set_var(key, value);
+        }
+    }
+}
+impl Drop for Environment {
+    fn drop(&mut self) {
+        for (k, v) in &self.0 {
+            unsafe {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+}
+fn node(name: &str, ready: bool) -> k8s_openapi::api::core::v1::Node {
+    serde_json::from_value(json!({"metadata":{"name":name,"uid":format!("uid-{name}"),"labels":{"localreplica.csi.hann.in/node":name}},"spec":{"providerID":format!("cloud://{name}")},"status":{"conditions":[{"type":"Ready","status":if ready{"True"}else{"False"},"lastTransitionTime":"2000-01-01T00:00:00Z"}],"addresses":[{"type":"InternalIP","address":if name=="a"{"10.0.0.1"}else{"10.0.0.2"}}]}})).unwrap()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_pvc_recovery_is_reentrant_rebuilds_and_can_fail_over_twice() {
+    let env = Environment::new();
+    env.set("LOCALREPLICA_NAMESPACE", NS);
+    let t = tempfile::tempdir().unwrap();
+    env.set("LOCALREPLICA_TLS_DIR", t.path());
+    for name in ["a", "b"] {
+        let cert = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+        std::fs::write(
+            t.path().join(format!("{name}.pem")),
+            cert.serialize_pem().unwrap(),
+        )
+        .unwrap();
+    }
+    let server = ApiServer::new();
+    let driver = Driver::controller(server.client());
+    server.set(CR,json!({"apiVersion":"storage.localreplica.hann.in/v1alpha1","kind":"LocalReplicaVolume","metadata":{"name":"vol-test","namespace":NS,"uid":"volume-uid","resourceVersion":"1"},"spec":{"request_name":"pvc-stable","size_bytes":8388608,"node_id":"a","writer_epoch":1,"replica":{"node_id":"b","address":"10.0.0.2:7443","server_name":"b","primary_certificate_sha256":"f".repeat(64),"interval_seconds":5},"failover":{"mode":"Automatic","lease_duration_seconds":30,"max_clock_skew_seconds":5,"max_checkpoint_age_seconds":3600,"node_not_ready_timeout_seconds":60}},"status":{"phase":"Staged","observed_node":"a","reason":"","replica":{"phase":"Synced","node_id":"b","checkpoint_seq":8,"checkpoint_created_at":localreplica_csi::replication_runtime::now()-20,"writer_epoch":1,"backend_volume_id":"backend","observed_at":0,"reason":""}}}));
+    server.set(LEASE,json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"writer-vol-test","namespace":NS,"resourceVersion":"1"},"spec":{"holderIdentity":"a:1","leaseDurationSeconds":30,"renewTime":"2000-01-01T00:00:00.000000Z"}}));
+    let pv:k8s_openapi::api::core::v1::PersistentVolume=serde_json::from_value(json!({"metadata":{"name":"pv-stable","uid":"pv-uid"},"spec":{"csi":{"driver":"localreplica.csi.hann.in","volumeHandle":"vol-test"},"claimRef":{"name":"data","namespace":"app","uid":"pvc-uid"},"nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"localreplica.csi.hann.in/node","operator":"In","values":["a","b"]}]}]}}}})).unwrap();
+    let pod = json!({"metadata":{"name":"db-0","namespace":"app","uid":"old-pod","resourceVersion":"1","ownerReferences":[{"apiVersion":"apps/v1","kind":"StatefulSet","name":"db","uid":"db-uid","controller":true}]},"spec":{"nodeName":"a","containers":[],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data"}}]}});
+    server.set(&format!("{PODS}/db-0"), pod.clone());
+    let mut nodes = vec![node("a", false), node("b", true)];
+    nodes[0]
+        .status
+        .as_mut()
+        .unwrap()
+        .conditions
+        .as_mut()
+        .unwrap()[0]
+        .last_transition_time = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+        k8s_openapi::chrono::Utc::now(),
+    ));
+    driver
+        .reconcile_failover_volume(&server.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.get(LEASE)["spec"]["holderIdentity"],
+        "a:1",
+        "short NotReady must not revoke the old writer"
+    );
+    assert_eq!(
+        server.volume().status.unwrap().failover.unwrap().reason,
+        "node_not_ready_timeout_pending"
+    );
+    // Recovery resets the continuous failure interval before any handoff.
+    let healthy = vec![node("a", true), node("b", true)];
+    driver
+        .reconcile_failover_volume(&server.volume(), &healthy, &pv)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.volume().status.unwrap().failover.unwrap().phase,
+        "Idle"
+    );
+    driver
+        .reconcile_failover_volume(&server.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    assert_eq!(server.get(LEASE)["spec"]["holderIdentity"], "a:1");
+    nodes[0] = node("a", false);
+    driver
+        .reconcile_failover_volume(&server.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.volume().status.unwrap().failover.unwrap().phase,
+        "Abandoning"
+    );
+    // A simultaneous controller's stale RV must lose rather than overwrite state.
+    let stale = server.volume();
+    driver
+        .reconcile_failover_volume(&stale, &nodes, &pv)
+        .await
+        .unwrap();
+    assert!(
+        driver
+            .reconcile_failover_volume(&stale, &nodes, &pv)
+            .await
+            .is_err()
+    );
+    assert_eq!(server.get(LEASE)["spec"]["holderIdentity"], "fenced:1");
+    assert_eq!(
+        server.volume().status.unwrap().failover.unwrap().phase,
+        "Freezing"
+    );
+    // Crash after Lease revocation but before publishing Freezing. A recovered
+    // old Node does not undo the already committed software handoff.
+    server.edit(CR, json!({"status":{"failover":{"phase":"Abandoning"}}}));
+    Driver::controller(server.client())
+        .reconcile_failover_volume(&server.volume(), &healthy, &pv)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.volume().status.unwrap().failover.unwrap().phase,
+        "Freezing"
+    );
+    assert_eq!(
+        server.volume().spec.node_id,
+        "a",
+        "must await actual receiver freeze"
+    );
+    server.edit(CR, json!({"status":{"replica":{"phase":"Frozen"}}}));
+    driver
+        .reconcile_failover_volume(&server.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    let assigned = server.volume();
+    assert_eq!(assigned.spec.node_id, "b");
+    assert_eq!(assigned.spec.writer_epoch, 2);
+    assert_eq!(assigned.metadata.uid.as_deref(), Some("volume-uid"));
+    assert_eq!(
+        assigned.spec.recovery.as_ref().unwrap().source_volume,
+        "vol-test"
+    );
+    // Restart the coordinator after assignment commit but before status/Pod cleanup.
+    let restarted = Driver::controller(server.client());
+    restarted
+        .reconcile_failover_volume(&server.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    assert!(
+        server
+            .objects
+            .lock()
+            .unwrap()
+            .get(&format!("{PODS}/db-0"))
+            .is_none()
+    );
+    assert_eq!(
+        server.volume().status.unwrap().failover.unwrap().phase,
+        "Recovering"
+    );
+    let leases = kube::Api::namespaced(server.client(), NS);
+    lease_api::renew(&leases, "vol-test", "b", 2, 30, Some(1), Some("volume-uid"))
+        .await
+        .unwrap();
+    assert_eq!(server.get(LEASE)["spec"]["holderIdentity"], "b:2");
+    server.edit(CR, json!({"status":{"phase":"Staged","observed_node":"b"}}));
+    restarted
+        .reconcile_failover_volume(&server.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.volume().status.unwrap().failover.unwrap().phase,
+        "Rebuilding"
+    );
+    server.edit(CR,json!({"status":{"replica":{"phase":"Synced","node_id":"a","writer_epoch":2,"checkpoint_seq":12}}}));
+    restarted
+        .reconcile_failover_volume(&server.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.volume().status.unwrap().failover.unwrap().phase,
+        "Complete"
+    );
+    // Second independent failover uses a new transaction and exact next epoch.
+    server.edit(
+        LEASE,
+        json!({"spec":{"renewTime":"2000-01-01T00:00:00.000000Z"}}),
+    );
+    let nodes = vec![node("a", true), node("b", false)];
+    restarted
+        .reconcile_failover_volume(&server.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    restarted
+        .reconcile_failover_volume(&server.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    server.edit(CR, json!({"status":{"replica":{"phase":"Frozen"}}}));
+    restarted
+        .reconcile_failover_volume(&server.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    assert_eq!(server.volume().spec.writer_epoch, 3);
+    assert_eq!(server.volume().spec.node_id, "a");
+    assert_eq!(server.volume().metadata.name.as_deref(), Some("vol-test"));
+    // Old-node kubelet retries must fail before any local mount operation.
+    let wrong = Driver {
+        node: "b".into(),
+        client: server.client(),
+        volumes: kube::Api::namespaced(server.client(), NS),
+        agent: None,
+        controller: false,
+    };
+    use localreplica_csi::csi::{
+        NodePublishVolumeRequest, NodeStageVolumeRequest, VolumeCapability, node_server::Node,
+        volume_capability,
+    };
+    let capability = VolumeCapability {
+        access_type: Some(volume_capability::AccessType::Mount(
+            volume_capability::MountVolume {
+                fs_type: "ext4".into(),
+                mount_flags: vec![],
+                volume_mount_group: String::new(),
+            },
+        )),
+        access_mode: Some(volume_capability::AccessMode {
+            mode: volume_capability::access_mode::Mode::SingleNodeWriter as i32,
+        }),
+    };
+    let error = wrong
+        .node_stage_volume(tonic::Request::new(NodeStageVolumeRequest {
+            volume_id: "vol-test".into(),
+            volume_capability: Some(capability.clone()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("wrong node"));
+    let error = wrong
+        .node_publish_volume(tonic::Request::new(NodePublishVolumeRequest {
+            volume_id: "vol-test".into(),
+            volume_capability: Some(capability),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("ownership changed"));
+    // Original provisioning retries retain the logical identity after two moves.
+    use localreplica_csi::csi::{
+        CapacityRange, CreateVolumeRequest, controller_server::Controller,
+    };
+    use sha2::{Digest, Sha256};
+    let empty_hash = format!("{:x}", Sha256::digest(b"{}"));
+    server.edit(CR,json!({"metadata":{"annotations":{"localreplica.hann.in/provisioning-parameters-sha256":empty_hash}}}));
+    let retry_capability = VolumeCapability {
+        access_type: Some(volume_capability::AccessType::Mount(Default::default())),
+        access_mode: Some(volume_capability::AccessMode {
+            mode: volume_capability::access_mode::Mode::SingleNodeWriter as i32,
+        }),
+    };
+    // CreateVolume hashes request_name, so this fixture tests the production
+    // request at its derived id as well as preserving the same stored UID.
+    let retry_id = format!("vol-{:x}", Sha256::digest(b"pvc-stable"))[..52].to_owned();
+    let mut retry_object = server.get(CR);
+    retry_object["metadata"]["name"] = retry_id.clone().into();
+    let retry_path = CR.replace("vol-test", &retry_id);
+    server.set(&retry_path, retry_object);
+    let retry = driver
+        .create_volume(tonic::Request::new(CreateVolumeRequest {
+            name: "pvc-stable".into(),
+            capacity_range: Some(CapacityRange {
+                required_bytes: 8388608,
+                limit_bytes: 8388608,
+            }),
+            volume_capabilities: vec![retry_capability],
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .volume
+        .unwrap();
+    assert_eq!(retry.volume_id, retry_id);
+    assert_eq!(retry.accessible_topology.len(), 2);
+    // A renewal between observation and fencing invalidates the old observed RV.
+    server.edit(LEASE, json!({"spec":{"holderIdentity":"a:3"}}));
+    let old_rv = server.get(LEASE)["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    server.edit(
+        LEASE,
+        json!({"spec":{"renewTime":"2099-01-01T00:00:00.000000Z"}}),
+    );
+    assert!(
+        lease_api::fence_expired(&leases, "vol-test", "a:3", 3, &old_rv)
+            .await
+            .is_err()
+    );
+    assert_eq!(server.get(LEASE)["spec"]["holderIdentity"], "a:3");
+}

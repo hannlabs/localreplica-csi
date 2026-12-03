@@ -17,14 +17,33 @@ pub struct VolumeSpec {
     pub request_name: String,
     pub size_bytes: u64,
     pub node_id: String,
+    #[serde(default = "initial_epoch")]
+    pub writer_epoch: u64,
     #[serde(default)]
     pub delete_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replica: Option<ReplicaPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover: Option<FailoverPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_by: Option<String>,
+}
+fn default_not_ready_timeout() -> u32 {
+    300
+}
+fn initial_epoch() -> u64 {
+    1
+}
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema, PartialEq)]
+pub struct FailoverPolicy {
+    pub mode: String,
+    pub lease_duration_seconds: u32,
+    pub max_clock_skew_seconds: u32,
+    pub max_checkpoint_age_seconds: u32,
+    #[serde(default = "default_not_ready_timeout")]
+    pub node_not_ready_timeout_seconds: u32,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, JsonSchema, PartialEq)]
 pub struct RecoveryPolicy {
@@ -34,7 +53,15 @@ pub struct RecoveryPolicy {
     pub writer_epoch: u64,
     pub backend_volume_id: String,
     pub operator_fenced: bool,
+    #[serde(default)]
+    pub node_abandonment_accepted: bool,
     pub rollback_accepted: bool,
+    #[serde(default)]
+    pub target_node: String,
+    #[serde(default)]
+    pub target_epoch: u64,
+    #[serde(default)]
+    pub fence_lease_resource_version: String,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, JsonSchema, PartialEq)]
 pub struct ReplicaPolicy {
@@ -62,6 +89,25 @@ pub struct VolumeStatus {
     pub observed_node: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replica: Option<ReplicaStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover: Option<FailoverStatus>,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, Default, JsonSchema, PartialEq)]
+pub struct FailoverStatus {
+    pub phase: String,
+    pub from_node: String,
+    pub to_node: String,
+    pub checkpoint_seq: u64,
+    pub started_at: u64,
+    pub reason: String,
+    #[serde(default)]
+    pub handoff_id: String,
+    #[serde(default)]
+    pub abandoned_node_uid: String,
+    #[serde(default)]
+    pub source_epoch: u64,
+    #[serde(default)]
+    pub node_not_ready_since: u64,
 }
 pub fn valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -72,11 +118,16 @@ pub fn crd() -> serde_json::Value {
     use kube::CustomResourceExt;
     let mut crd = serde_json::to_value(LocalReplicaVolume::crd()).expect("serialize CRD");
     crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["x-kubernetes-validations"] = serde_json::json!([
-        {"rule":"self.node_id == oldSelf.node_id","message":"node placement is immutable; fenced recovery requires a separate protocol"},
+        {"rule":"!has(self.failover) || (self.failover.mode == 'Automatic' && has(self.replica) && self.failover.lease_duration_seconds >= 10 && self.failover.lease_duration_seconds <= 120 && self.failover.max_clock_skew_seconds >= 1 && self.failover.max_clock_skew_seconds < self.failover.lease_duration_seconds && self.failover.max_checkpoint_age_seconds > 0 && self.failover.node_not_ready_timeout_seconds >= 10 && self.failover.node_not_ready_timeout_seconds <= 86400)","message":"automatic failover requires two replicas and bounded lease parameters"},
+        {"rule":"!has(self.replica) || self.replica.node_id != self.node_id","message":"replica must be on a distinct node"},
+        {"rule":"self.node_id == oldSelf.node_id || (has(self.recovery) && self.writer_epoch == oldSelf.writer_epoch + 1 && self.node_id == self.recovery.target_node && self.recovery.target_epoch == self.writer_epoch)","message":"writer placement may change only in a single-epoch lease handoff"},
+        {"rule":"self.writer_epoch == oldSelf.writer_epoch || (has(self.failover) && self.failover.mode == 'Automatic' && has(oldSelf.replica) && has(self.replica) && has(self.recovery) && self.writer_epoch == oldSelf.writer_epoch + 1 && self.node_id == oldSelf.replica.node_id && self.replica.node_id == oldSelf.node_id && self.recovery.writer_epoch == oldSelf.writer_epoch && self.recovery.target_epoch == self.writer_epoch && self.recovery.target_node == self.node_id && self.recovery.node_abandonment_accepted && self.recovery.rollback_accepted && size(self.recovery.fence_lease_resource_version) > 0)","message":"writer epoch must advance exactly once during lease handoff"},
         {"rule":"self.size_bytes == oldSelf.size_bytes","message":"resize is not supported"},
         {"rule":"self.request_name == oldSelf.request_name","message":"volume request identity is immutable"},
-        {"rule":"has(self.replica) == has(oldSelf.replica) && (!has(self.replica) || self.replica == oldSelf.replica)","message":"replica placement and identity are immutable"},
-        {"rule":"has(self.recovery) == has(oldSelf.recovery) && (!has(self.recovery) || self.recovery == oldSelf.recovery)","message":"recovery identity is immutable"},
+        {"rule":"has(self.replica) == has(oldSelf.replica) && (!has(self.replica) || self.replica == oldSelf.replica || (self.writer_epoch == oldSelf.writer_epoch + 1 && self.replica.node_id == oldSelf.node_id && has(self.recovery) && self.recovery.target_epoch == self.writer_epoch))","message":"replica identity may change only during a single-epoch recovery"},
+        {"rule":"has(self.recovery) == has(oldSelf.recovery) || (!has(oldSelf.recovery) && has(self.recovery) && self.writer_epoch == oldSelf.writer_epoch + 1 && self.recovery.target_node == self.node_id && self.recovery.target_epoch == self.writer_epoch && size(self.recovery.fence_lease_resource_version) > 0)","message":"recovery may be added only during a fenced single-epoch transition"},
+        {"rule":"!has(oldSelf.recovery) || (has(self.recovery) && (self.recovery == oldSelf.recovery || (self.writer_epoch == oldSelf.writer_epoch + 1 && self.recovery.writer_epoch == oldSelf.writer_epoch && self.recovery.target_epoch == self.writer_epoch)))","message":"recovery transaction may change only for the next epoch"},
+        {"rule":"has(self.failover) == has(oldSelf.failover) && (!has(self.failover) || self.failover == oldSelf.failover)","message":"automatic failover policy is immutable"},
         {"rule":"!has(oldSelf.retired_by) || (has(self.retired_by) && self.retired_by == oldSelf.retired_by)","message":"retired ownership cannot be reverted or reassigned"},
         {"rule":"!oldSelf.delete_requested || self.delete_requested","message":"deletion cannot be cancelled after acceptance"}
     ]);

@@ -30,6 +30,9 @@ rules:
   resources: [persistentvolumeclaims]
   verbs: [get, list, watch, update, patch]
 - apiGroups: ['']
+  resources: [pods]
+  verbs: [get, list, delete]
+- apiGroups: ['']
   resources: [nodes]
   verbs: [get, list, watch]
 - apiGroups: ['']
@@ -38,12 +41,18 @@ rules:
 - apiGroups: [storage.k8s.io]
   resources: [storageclasses, csinodes, volumeattachments]
   verbs: [get, list, watch]
+- apiGroups: [coordination.k8s.io]
+  resources: [leases]
+  verbs: [get, list, watch, create, update, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: localreplica-node
 rules:
+- apiGroups: [coordination.k8s.io]
+  resources: [leases]
+  verbs: [get, create, patch]
 - apiGroups: [storage.localreplica.hann.in]
   resources: [localreplicavolumes, localreplicavolumes/status, localreplicavolumes/finalizers]
   verbs: [get, list, watch, patch, update]
@@ -114,7 +123,7 @@ spec:
         - {name: socket, mountPath: /csi}
       - name: provisioner
         image: registry.k8s.io/sig-storage/csi-provisioner:v5.2.0
-        args: [--csi-address=/csi/csi.sock, --leader-election=false, --strict-topology, --timeout=120s, --v=2]
+        args: [--csi-address=/csi/csi.sock, --leader-election=true, --timeout=120s, --v=2]
         volumeMounts:
         - {name: socket, mountPath: /csi}
       volumes:

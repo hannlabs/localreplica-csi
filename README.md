@@ -70,7 +70,7 @@ docs/              Usage, design, reference, and validation documentation
 
 Regression tests cover volume commit recovery, replication, the NBD protocol, space budgets, and monitoring. Alerts are validated with promtool rule scenarios. Isolated VM tools reproduce real NBD/ext4, single-node CSI, and two-node failure scenarios; results are tied to a specific binary digest. [Testing entry point](docs/testing/README_zh.md)
 
-Prometheus metrics, optional scrape configuration and alert rules, and a Grafana dashboard are provided. The full failure matrix, long-running tests, key rotation, and upgrade migration remain unfinished. Synchronous replication, RWX, S3, online expansion, and automatic infrastructure fencing are not provided. [Roadmap](docs/roadmap_zh.md)
+Prometheus metrics, optional scrape configuration and alert rules, and a Grafana dashboard are provided. The full failure matrix, long-running tests, key rotation, and upgrade migration remain unfinished. Opt-in same-PVC failover, Kubernetes node-timeout handoff, and post-failover replica rebuilding are implemented; see the [failover guide](docs/guides/failover_zh.md) (currently Chinese only). Synchronous replication, RWX, S3, and online expansion are not provided. [Roadmap](docs/roadmap_zh.md)
 
 ## GitHub Actions and image publishing
 

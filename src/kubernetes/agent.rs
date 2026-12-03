@@ -25,6 +25,7 @@ pub struct Agent {
     pub kubelet: PathBuf,
     pub store: Store,
     workers: HashMap<String, Worker>,
+    writer_leases: HashMap<String, std::sync::Arc<crate::kubernetes::writer_lease::WriterLease>>,
     _lock: File,
 }
 fn command(program: &str, args: &[&str]) -> Result<()> {
@@ -95,6 +96,7 @@ impl Agent {
             kubelet: kubelet.into(),
             store,
             workers: HashMap::new(),
+            writer_leases: HashMap::new(),
             _lock: lock,
         })
     }
@@ -199,8 +201,13 @@ impl Agent {
         let d = device.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let signal = stop.clone();
+        let lease = self.writer_leases.get(&v.id).cloned();
         let handle = thread::spawn(move || {
-            crate::nbd::attach_managed(&path, &d, signal).map_err(|e| e.to_string())
+            let result = match lease {
+                Some(lease) => crate::nbd::attach_managed_fenced(&path, &d, signal, lease),
+                None => crate::nbd::attach_managed(&path, &d, signal),
+            };
+            result.map_err(|e| e.to_string())
         });
         self.workers.insert(v.id.clone(), Worker { handle, stop });
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -216,13 +223,66 @@ impl Agent {
         }
         Err(error("NBD attach timed out"))
     }
+    pub fn renew_writer_lease(&mut self, id: &str, deadline: u64) -> Result<()> {
+        if !valid_id(id) || crate::kubernetes::writer_lease::boottime_ns() >= deadline {
+            return Err(error("invalid or expired writer deadline"));
+        }
+        self.writer_leases
+            .entry(id.into())
+            .or_insert_with(|| {
+                std::sync::Arc::new(crate::kubernetes::writer_lease::WriterLease::new(
+                    Duration::ZERO,
+                ))
+            })
+            .renew_until(deadline);
+        Ok(())
+    }
+    /// Preserve divergent data for inspection; never merge it into the new branch.
+    pub fn quarantine_writer(&mut self, id: &str) -> Result<()> {
+        self.request_writer_fence(id);
+        self.retire(id)?;
+        let root = self.volume_path(id)?;
+        if root.exists() {
+            // Quarantine is deliberately not Volume::open: an interrupted or
+            // failed old writer may have io-health=1/2 or an unfinished intent.
+            // Preserve it byte-for-byte without replaying or clearing anything.
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(root.join("LOCK"))?;
+            lock.try_lock()?;
+            let state: crate::State = serde_json::from_slice(&fs::read(root.join("state.json"))?)?;
+            if state.writer_epoch == 0 {
+                return Err(error("invalid stale writer epoch"));
+            }
+            let epoch = state.writer_epoch;
+            let stale = root.with_file_name(format!("{id}.retired-epoch-{epoch}"));
+            if stale.exists() {
+                return Err(error("quarantine destination already exists"));
+            }
+            fs::rename(&root, &stale)?;
+            File::open(root.parent().unwrap())?.sync_all()?;
+        }
+        Ok(())
+    }
+    pub fn request_writer_fence(&mut self, id: &str) {
+        if let Some(lease) = self.writer_leases.get(id) {
+            lease.expire();
+        }
+        if let Some(worker) = self.workers.get(id) {
+            worker.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     pub fn prepare_recovery(
         &mut self,
         id: &str,
         bytes: u64,
         recovery: &crate::cluster::RecoveryPolicy,
     ) -> Result<()> {
-        if !recovery.operator_fenced || !recovery.rollback_accepted {
+        if !(recovery.operator_fenced
+            || (recovery.source_volume == id && recovery.node_abandonment_accepted))
+            || !recovery.rollback_accepted
+        {
             return Err(error("recovery acknowledgements missing"));
         }
         let root = self.volume_path(id)?;
@@ -238,17 +298,29 @@ impl Agent {
                 || state.writer_epoch != next_epoch
                 || state.size != bytes
             {
-                return Err(error("recovery destination identity conflicts"));
+                if recovery.source_volume != id {
+                    return Err(error("recovery destination identity conflicts"));
+                }
+                self.quarantine_writer(id)?;
+            } else {
+                if local.phase == "Reserved" || local.phase == "Retired" {
+                    self.store.phase(id, "Formatted", "")?;
+                }
+                return Ok(());
             }
-            if local.phase == "Reserved" {
-                self.store.phase(id, "Formatted", "")?;
-            }
-            return Ok(());
         }
         if !crate::cluster::valid_id(&recovery.source_volume) {
             return Err(error("invalid recovery source"));
         }
-        let replica = self.root.join("replicas").join(&recovery.source_volume);
+        let generation = self.root.join("replicas").join(format!(
+            "{}-epoch-{}",
+            recovery.source_volume, recovery.writer_epoch
+        ));
+        let replica = if recovery.source_volume == id || generation.exists() {
+            generation
+        } else {
+            self.root.join("replicas").join(&recovery.source_volume)
+        };
         let source = Volume::open(&replica)?;
         let state = source.state()?;
         if state.active.is_some()
@@ -615,7 +687,11 @@ mod recovery_tests {
             writer_epoch: state.writer_epoch,
             backend_volume_id: state.volume_id,
             operator_fenced: true,
+            node_abandonment_accepted: false,
             rollback_accepted: true,
+            target_node: "node-b".into(),
+            target_epoch: 2,
+            fence_lease_resource_version: "rv-1".into(),
         };
         agent.prepare_recovery("vol-new", 8 << 20, &policy)?;
         assert_eq!(agent.store.get("vol-new")?.unwrap().phase, "Formatted");
@@ -632,6 +708,90 @@ mod recovery_tests {
         let mut wrong = policy;
         wrong.backend_volume_id = "different-volume".into();
         assert!(agent.prepare_recovery("vol-new", 8 << 20, &wrong).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod same_handle_tests {
+    use super::*;
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_handle_promotes_rebuilds_and_quarantines_stale_branch_on_second_takeover()
+    -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let kubelet = t.path().join("kubelet");
+        fs::create_dir(&kubelet)?;
+        let mut a = Agent::open(&t.path().join("a"), "a", &kubelet)?;
+        let mut b = Agent::open(&t.path().join("b"), "b", &kubelet)?;
+        let id = "vol-stable";
+        for agent in [&mut a, &mut b] {
+            agent.store.reserve(&LocalVolume {
+                id: id.into(),
+                bytes: 8 << 20,
+                device: 63,
+                phase: "Reserved".into(),
+                staging: String::new(),
+            })?;
+        }
+        let primary = Volume::init(&a.volume_path(id)?, 8 << 20)?;
+        primary.write(0, &[11; 512]).await?;
+        let cp = primary.rolling_begin(8).await?;
+        let follower = b.root.join(format!("replicas/{id}-epoch-1"));
+        primary.rolling_sync_to(&follower, None)?;
+        primary.write(0, &[99; 512]).await?; // never sent; must never be merged back
+        drop(primary);
+        fs::write(a.volume_path(id)?.join("io-health"), b"2")?;
+        let mut transaction = crate::cluster::RecoveryPolicy {
+            source_volume: id.into(),
+            source_uid: "uid".into(),
+            minimum_checkpoint: cp.checkpoint_seq,
+            writer_epoch: 1,
+            backend_volume_id: cp.volume_id,
+            operator_fenced: false,
+            node_abandonment_accepted: true,
+            rollback_accepted: true,
+            target_node: "b".into(),
+            target_epoch: 2,
+            fence_lease_resource_version: "lease-rv".into(),
+        };
+        b.prepare_recovery(id, 8 << 20, &transaction)?;
+        b.prepare_recovery(id, 8 << 20, &transaction)?;
+        let promoted = Volume::open(&b.volume_path(id)?)?;
+        assert_eq!(promoted.read(0, 512).await?, vec![11; 512]);
+        assert_eq!(promoted.state()?.writer_epoch, 2);
+        promoted.write(512, &[22; 512]).await?;
+        let cp = promoted.rolling_begin(8).await?;
+        let rebuilt = a.root.join(format!("replicas/{id}-epoch-2"));
+        promoted.rolling_sync_to(&rebuilt, None)?;
+        drop(promoted);
+        transaction.writer_epoch = 2;
+        transaction.target_epoch = 3;
+        transaction.target_node = "a".into();
+        transaction.minimum_checkpoint = cp.checkpoint_seq;
+        a.prepare_recovery(id, 8 << 20, &transaction)?;
+        let current = Volume::open(&a.volume_path(id)?)?;
+        assert_eq!(current.state()?.writer_epoch, 3);
+        assert_eq!(current.read(0, 512).await?, vec![11; 512]);
+        assert_eq!(current.read(512, 512).await?, vec![22; 512]);
+        let stale = a
+            .volume_path(id)?
+            .with_file_name(format!("{id}.retired-epoch-1"));
+        assert_eq!(fs::read(stale.join("io-health"))?, b"2");
+        assert!(Volume::open(&stale).is_err());
+        // The uncertain branch is retained, not silently repaired or replayed.
+        let stale_state: crate::State =
+            serde_json::from_slice(&fs::read(stale.join("state.json"))?)?;
+        assert_eq!(stale_state.writer_epoch, 1);
+        drop(current);
+        drop(a);
+        let mut restarted = Agent::open(&t.path().join("a"), "a", &kubelet)?;
+        restarted.prepare_recovery(id, 8 << 20, &transaction)?;
+        assert_eq!(
+            Volume::open(&restarted.volume_path(id)?)?
+                .state()?
+                .writer_epoch,
+            3
+        );
         Ok(())
     }
 }

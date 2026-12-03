@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [single, recovery, faults]
+        suite: [single, recovery, failover, faults]
     env:
       K3S_VERSION: v1.32.5+k3s1
     steps:

@@ -2,7 +2,7 @@
 """Two real k3s nodes in isolated QEMU VMs. Private Ethernet only; no host k3s/NBD."""
 import argparse,base64,hashlib,json,os,queue,secrets,shutil,socket,subprocess,threading,time
 from pathlib import Path
-p=argparse.ArgumentParser();p.add_argument('--packages',type=Path,required=True);p.add_argument('--binary',type=Path,required=True);p.add_argument('--k3s',type=Path,required=True);p.add_argument('--images',type=Path,required=True);p.add_argument('--output-dir',type=Path,required=True);p.add_argument('--recovery',action='store_true');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--packages',type=Path,required=True);p.add_argument('--binary',type=Path,required=True);p.add_argument('--k3s',type=Path,required=True);p.add_argument('--images',type=Path,required=True);p.add_argument('--output-dir',type=Path,required=True);p.add_argument('--recovery',action='store_true');p.add_argument('--automatic-failover',action='store_true');a=p.parse_args()
 repo=Path(__file__).resolve().parents[2];out=a.output_dir.resolve();out.mkdir(exist_ok=False);pkg=a.packages.resolve();binary=a.binary.resolve();checks=[];vms=[]
 def run(cmd):subprocess.run([str(x) for x in cmd],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
 pki=out/'pki';pki.mkdir();tls=out/'tls';tls.mkdir();token=out/'join-token';token.write_text(secrets.token_hex(32));token.chmod(0o600)
@@ -138,6 +138,37 @@ try:
   server.command('for i in $(seq 1 180); do [ "$(k3s kubectl -n localreplica-system get localreplicavolumes -o name | wc -l)" -eq 0 ] && [ "$(k3s kubectl get pv -o name | wc -l)" -eq 0 ] && exit 0; sleep 2; done; exit 1',400)
   for vm in [server,worker]:vm.command('test -z "$(/usr/bin/busybox ls -A /var/lib/localreplica/volumes)"; test -z "$(/usr/bin/busybox ls -A /var/lib/localreplica/replicas)"')
   passed('recovered workload and retired source cleaned up both primary and follower data')
+ if a.automatic_failover:
+  # No cloud API or external fencing program: Kubernetes readiness and Lease expiry drive recovery.
+  apply({'apiVersion':'storage.k8s.io/v1','kind':'StorageClass','metadata':{'name':'localreplica-auto'},'provisioner':'localreplica.csi.hann.in','reclaimPolicy':'Retain','volumeBindingMode':'WaitForFirstConsumer','parameters':{'replicas':'2','replicaIntervalSeconds':'5','failover':'automatic','dataLossAcknowledgement':'rollback-to-complete-replica','writerLeaseSeconds':'30','nodeNotReadyTimeoutSeconds':'120','maxCheckpointAgeSeconds':'1800'}})
+  apply({'apiVersion':'v1','kind':'PersistentVolumeClaim','metadata':{'name':'stable-data'},'spec':{'accessModes':['ReadWriteOnce'],'storageClassName':'localreplica-auto','resources':{'requests':{'storage':'64Mi'}}}})
+  app={'apiVersion':'apps/v1','kind':'Deployment','metadata':{'name':'stable'},'spec':{'replicas':1,'strategy':{'type':'Recreate'},'selector':{'matchLabels':{'app':'stable'}},'template':{'metadata':{'labels':{'app':'stable'}},'spec':{'affinity':{'nodeAffinity':{'preferredDuringSchedulingIgnoredDuringExecution':[{'weight':100,'preference':{'matchExpressions':[{'key':'kubernetes.io/hostname','operator':'In','values':['localreplica-b']}]}}]}},'containers':[{'name':'app','image':'localreplica-csi:e2e','imagePullPolicy':'Never','command':['/bin/sh','-ec','if [ ! -f /data/hash ]; then echo stable-payload >/data/value; dd if=/dev/urandom of=/data/random bs=65536 count=16; sha256sum /data/random >/data/hash; sync; fi; sleep 3600'],'volumeMounts':[{'name':'data','mountPath':'/data'}]}],'volumes':[{'name':'data','persistentVolumeClaim':{'claimName':'stable-data'}}]}}}}
+  apply(app)
+  server.command('k3s kubectl rollout status deployment/stable --timeout=600s; k3s kubectl exec deployment/stable -- sha256sum -c /data/hash',700)
+  def get_json(command):
+   r=server.command('printf "JSON_BEGIN\\n"; '+command+'; printf "\\nJSON_END\\n"')
+   return json.loads(r.split('JSON_BEGIN\n')[1].split('\nJSON_END')[0])
+  claim=get_json('k3s kubectl get pvc stable-data -o json');bound=get_json('k3s kubectl get pv '+claim['spec']['volumeName']+' -o json');stable_id=bound['spec']['csi']['volumeHandle']
+  stable=get_json('k3s kubectl -n localreplica-system get localreplicavolumes '+stable_id+' -o json')
+  assert stable['spec']['node_id']=='localreplica-b',stable
+  server.command('for i in $(seq 1 300); do p=$(k3s kubectl -n localreplica-system get localreplicavolumes '+stable_id+' -o jsonpath="{.status.replica.phase}"); [ "$p" = Synced ] && exit 0; sleep 2; done; exit 1',700)
+  # Keep the old VM alive and isolate its virtual network. A short outage must
+  # not migrate; after the continuous node timeout the replica takes over.
+  worker.command('iptables=$(cat /work/test-iptables); "$iptables" -I OUTPUT -p tcp --dport 7443 -j DROP')
+  worker.qmp(False)
+  server.command('sleep 40; test "$(k3s kubectl -n localreplica-system get localreplicavolumes '+stable_id+' -o jsonpath="{.spec.writer_epoch}")" = 1',90)
+  passed('short NotReady interval did not abandon the stable PVC writer')
+  server.command('for i in $(seq 1 300); do e=$(k3s kubectl -n localreplica-system get localreplicavolumes '+stable_id+' -o jsonpath="{.spec.writer_epoch}"); [ "$e" = 2 ] && exit 0; sleep 2; done; exit 1',700)
+  server.command('k3s kubectl rollout status deployment/stable --timeout=600s; k3s kubectl exec deployment/stable -- sh -ec \'test "$(cat /data/value)" = stable-payload; sha256sum -c /data/hash\'',700)
+  after_claim=get_json('k3s kubectl get pvc stable-data -o json');after_bound=get_json('k3s kubectl get pv '+claim['spec']['volumeName']+' -o json')
+  assert after_claim['metadata']['uid']==claim['metadata']['uid'];assert after_bound['metadata']['uid']==bound['metadata']['uid'];assert after_bound['spec']['csi']['volumeHandle']==stable_id
+  passed('continuous NotReady timeout recovered unchanged PVC/PV/volumeHandle without external isolation')
+  # Reboot only the isolated test VM to release its stale kernel mounts, then reconnect.
+  worker.cut();worker=VM('localreplica-b','connect');worker.wait('LOCALREPLICA_K8S_VM_READY')
+  server.command('k3s kubectl wait --for=condition=Ready node/localreplica-b --timeout=600s',700)
+  server.command('for i in $(seq 1 300); do p=$(k3s kubectl -n localreplica-system get localreplicavolumes '+stable_id+' -o jsonpath="{.status.failover.phase}"); [ "$p" = Complete ] && exit 0; sleep 2; done; exit 1',700)
+  worker.command('test -d /var/lib/localreplica/volumes/'+stable_id+'.retired-epoch-1; test -f /var/lib/localreplica/replicas/'+stable_id+'-epoch-2/state.json')
+  passed('returning old node quarantined stale branch and rebuilt epoch-2 replica without automatic failback')
  status='passed'
 except BaseException:
  status='failed'
@@ -150,4 +181,4 @@ except BaseException:
  raise
 finally:
  for vm in vms:vm.cut()
- (out/'report.json').write_text(json.dumps({'status':locals().get('status','failed'),'checks':checks,'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),'scope':'two real k3s nodes inside isolated QEMU VMs; mTLS background replication; private virtual cable disconnect; no host k3s/NBD. Manual fenced recovery included when --recovery is selected.'},indent=2)+'\n')
+ (out/'report.json').write_text(json.dumps({'status':locals().get('status','failed'),'checks':checks,'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),'scope':'two isolated QEMU k3s nodes; mTLS replication and private cable disconnect; manual recovery with --recovery; stable-PVC Kubernetes-timeout recovery/rebuild with --automatic-failover; no host k3s/NBD.'},indent=2)+'\n')

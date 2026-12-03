@@ -317,3 +317,21 @@ groups:
       description: A live exporter may be blocked in local I/O while HTTP and inventory
         remain healthy. Inspect disk and kernel state; do not infer success from completed-request
         latency.
+  - alert: LocalReplicaFailoverBlocked
+    expr: localreplica_volume_failover_state{phase=~"WaitingForNode|Abandoning|Blocked|Freezing|Recovering"} == 1
+    for: 5m
+    labels:
+      severity: critical
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica failover has not completed
+      description: Inspect LocalReplicaVolume status, node readiness timeout and writer Lease, workload placement and target checkpoint. Inspect the recorded abandonment transaction before intervening.
+  - alert: LocalReplicaReplicaRebuildPending
+    expr: localreplica_volume_failover_state{phase="Rebuilding"} == 1
+    for: 10m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica workload recovered without a replacement replica
+      description: The promoted writer is serving but redundancy has not recovered. Return or replace the abandoned node under the recovery procedure and verify the new epoch is synced.

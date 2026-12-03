@@ -340,3 +340,35 @@ tests:
   - eval_time: 8m
     alertname: LocalReplicaIOStalled
     exp_alerts: []
+- name: failover blocked and rebuild pending are independently visible
+  interval: 1m
+  input_series:
+  - series: localreplica_volume_failover_state{volume="vol-blocked",node="a",phase="WaitingForNode"}
+    values: 1x20
+  - series: localreplica_volume_failover_state{volume="vol-rebuilding",node="b",phase="Rebuilding"}
+    values: 1x20
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: LocalReplicaFailoverBlocked
+    exp_alerts:
+    - exp_labels:
+        volume: vol-blocked
+        node: a
+        phase: WaitingForNode
+        severity: critical
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica failover has not completed
+        description: Inspect LocalReplicaVolume status, node readiness timeout and writer Lease, workload placement and target checkpoint. Inspect the recorded abandonment transaction before intervening.
+  - eval_time: 11m
+    alertname: LocalReplicaReplicaRebuildPending
+    exp_alerts:
+    - exp_labels:
+        volume: vol-rebuilding
+        node: b
+        phase: Rebuilding
+        severity: warning
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica workload recovered without a replacement replica
+        description: The promoted writer is serving but redundancy has not recovered. Return or replace the abandoned node under the recovery procedure and verify the new epoch is synced.

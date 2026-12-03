@@ -64,6 +64,42 @@ pub fn volumes(text: &mut Text, volumes: &[crate::cluster::LocalReplicaVolume]) 
         );
         let replica = volume.status.as_ref().and_then(|s| s.replica.as_ref());
         text.sample(
+            "localreplica_volume_writer_epoch",
+            &labels,
+            volume.spec.writer_epoch,
+        );
+        if let Some(failover) = volume.status.as_ref().and_then(|s| s.failover.as_ref()) {
+            text.sample(
+                "localreplica_volume_failover_state",
+                &[
+                    ("volume", id),
+                    ("node", &volume.spec.node_id),
+                    ("phase", failover.phase.as_str()),
+                ],
+                1,
+            );
+            text.sample(
+                "localreplica_volume_failover_checkpoint_sequence",
+                &labels,
+                failover.checkpoint_seq,
+            );
+            text.sample(
+                "localreplica_volume_failover_started_timestamp_seconds",
+                &labels,
+                failover.started_at,
+            );
+        } else {
+            text.sample(
+                "localreplica_volume_failover_state",
+                &[
+                    ("volume", id),
+                    ("node", &volume.spec.node_id),
+                    ("phase", "Idle"),
+                ],
+                1,
+            );
+        }
+        text.sample(
             "localreplica_volume_replica_checkpoint_timestamp_seconds",
             &labels,
             replica.map_or(0, |s| s.checkpoint_created_at),

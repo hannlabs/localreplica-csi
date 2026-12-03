@@ -68,7 +68,7 @@ docs/             使用、设计、参考与验收证据索引
 
 当前回归覆盖卷提交恢复、复制、NBD 协议、空间预算和监控；告警通过 promtool 的规则场景验证。真实 NBD/ext4、单节点 CSI 与双节点故障场景由隔离 VM 工具复现，运行结果绑定具体二进制摘要。[测试入口](docs/testing/README_zh.md)
 
-已提供 Prometheus metrics、可选抓取与告警规则和 Grafana 仪表盘；完整故障矩阵、长稳、密钥轮换与升级迁移仍待完成；同步复制、RWX、S3、在线扩容和自动基础设施 fencing 尚未提供。[路线图](docs/roadmap_zh.md)
+已提供 Prometheus metrics、可选抓取与告警规则和 Grafana 仪表盘；完整故障矩阵、长稳、密钥轮换与升级迁移仍待完成；已增加显式启用的同 PVC 自动接管、Kubernetes 节点超时交接和接管后副本重建，见[故障接管指南](docs/guides/failover_zh.md)；同步复制、RWX、S3 和在线扩容尚未提供。[路线图](docs/roadmap_zh.md)
 
 ## GitHub Actions 与镜像发布
 

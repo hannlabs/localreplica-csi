@@ -82,7 +82,7 @@ kubectl --context YOUR_CONTEXT -n localreplica-system logs daemonset/localreplic
 ## 旧主隔离后的恢复
 
 异步恢复会放弃最后完整副本之后的写入。先从外部确认旧主不可能继续 I/O，保留基础设施隔离证据。
-Node NotReady、心跳或 Lease 不能作为隔离证明。恢复标志只是操作者确认，组件不执行物理 fencing。
+Node NotReady、心跳或 Lease 不能作为隔离证明。下面描述默认人工恢复，标志只是操作者确认；显式启用的同 PVC 自动接管按节点连续异常超时和 writer Lease 交接，见[接管指南](failover_zh.md)。
 
 在副本所在节点创建新的恢复 PVC；现有源 PVC 不原地改节点，以避免混淆旧写主权。
 一次恢复使用专用 StorageClass，参数示意：

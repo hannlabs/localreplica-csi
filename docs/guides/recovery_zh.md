@@ -39,3 +39,5 @@ localreplica-csi nbd DIR /dev/nbdN
 恢复不会重用失败活动层，提升时 writer_epoch 递增。原未引用活动文件由后续 GC 处理。
 此流程针对已经记录的 NBD 后端错误；不替代所有崩溃边界的事务日志，也不包含 CLI 直接写入失败的自动标记。
 真实 VM 验收使用独立的原始 NBD 卷触发源端满盘，不声称满盘后的活动文件系统可以无损继续使用。
+
+同 PVC/PV/CSI 身份的显式自动接管使用节点异常超时与 writer Lease 的独立策略，见[自动接管指南](failover_zh.md)。本文的新 PVC 人工恢复流程仍可使用，不能用 Lease 过期代替人工隔离确认。

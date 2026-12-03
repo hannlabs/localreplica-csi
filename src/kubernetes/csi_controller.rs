@@ -9,7 +9,7 @@ impl controller_server::Controller for Driver {
         request: Request<CreateVolumeRequest>,
     ) -> Result<Response<CreateVolumeResponse>, Status> {
         use crate::{
-            cluster::{LocalReplicaVolume, TOPOLOGY, VolumeSpec},
+            cluster::{FailoverPolicy, LocalReplicaVolume, TOPOLOGY, VolumeSpec},
             driver::{capability, internal, response},
         };
         use kube::api::PostParams;
@@ -32,6 +32,41 @@ impl controller_server::Controller for Driver {
         let range = r.capacity_range.unwrap_or_default();
         let bytes = crate::capacity::requested(range.required_bytes, range.limit_bytes)
             .map_err(|e| Status::out_of_range(e.to_string()))?;
+        let id = format!("vol-{:x}", Sha256::digest(r.name.as_bytes()))[..52].to_string();
+        let sorted_parameters: std::collections::BTreeMap<_, _> = r.parameters.iter().collect();
+        let parameter_hash = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&sorted_parameters).map_err(internal)?)
+        );
+        if let Some(existing) = self.volumes.get_opt(&id).await.map_err(internal)? {
+            if existing
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("localreplica.hann.in/provisioning-parameters-sha256"))
+                == Some(&parameter_hash)
+            {
+                if existing.spec.request_name != r.name
+                    || existing.spec.delete_requested
+                    || existing.spec.retired_by.is_some()
+                    || existing.spec.size_bytes < range.required_bytes as u64
+                    || (range.limit_bytes > 0
+                        && existing.spec.size_bytes > range.limit_bytes as u64)
+                {
+                    return Err(Status::already_exists("incompatible existing volume"));
+                }
+                return response(created_volume(&existing));
+            }
+            if existing.spec.writer_epoch > 1
+                && existing
+                    .spec
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|p| p.source_volume == id)
+            {
+                return Err(Status::already_exists("provisioning parameters changed"));
+            }
+        }
         let topology = r
             .accessibility_requirements
             .as_ref()
@@ -70,6 +105,19 @@ impl controller_server::Controller for Driver {
                     .filter(|n| n.metadata.name.as_deref() != Some(&topology))
                     .collect();
                 candidates.sort_by_key(|n| n.metadata.name.clone());
+                candidates.retain(|n| {
+                    let Some(requirements) = r
+                        .accessibility_requirements
+                        .as_ref()
+                        .filter(|t| !t.requisite.is_empty())
+                    else {
+                        return true;
+                    };
+                    requirements
+                        .requisite
+                        .iter()
+                        .any(|t| t.segments.get(TOPOLOGY) == n.metadata.name.as_ref())
+                });
                 let (node, ip) = candidates
                     .into_iter()
                     .find_map(|n| {
@@ -118,8 +166,6 @@ impl controller_server::Controller for Driver {
                 ));
             }
         };
-        let id = format!("vol-{:x}", Sha256::digest(r.name.as_bytes()));
-        let id = id[..52].to_string();
         let recovery = if let Some(source_id) = r.parameters.get("recoverySource") {
             if !crate::cluster::valid_id(source_id)
                 || r.parameters.get("fenceAcknowledgement").map(String::as_str)
@@ -188,7 +234,11 @@ impl controller_server::Controller for Driver {
                 writer_epoch: state.writer_epoch,
                 backend_volume_id: state.backend_volume_id.clone(),
                 operator_fenced: true,
+                node_abandonment_accepted: false,
                 rollback_accepted: true,
+                target_node: topology.clone(),
+                target_epoch: state.writer_epoch.saturating_add(1),
+                fence_lease_resource_version: String::new(),
             };
             if source.spec.retired_by.is_none() {
                 self.volumes.patch(source_id,&kube::api::PatchParams::default(),&kube::api::Patch::Merge(serde_json::json!({"metadata":{"resourceVersion":source.metadata.resource_version},"spec":{"retired_by":id}}))).await.map_err(internal)?;
@@ -197,18 +247,94 @@ impl controller_server::Controller for Driver {
         } else {
             None
         };
+        let failover = match r.parameters.get("failover").map(String::as_str) {
+            None | Some("manual") => None,
+            Some("automatic") if replica.is_some() => {
+                if r.parameters
+                    .get("dataLossAcknowledgement")
+                    .map(String::as_str)
+                    != Some("rollback-to-complete-replica")
+                    || recovery.is_some()
+                {
+                    return Err(Status::failed_precondition(
+                        "automatic failover requires explicit asynchronous rollback acceptance and a fresh volume",
+                    ));
+                }
+                let lease = r
+                    .parameters
+                    .get("writerLeaseSeconds")
+                    .map(String::as_str)
+                    .unwrap_or("30")
+                    .parse::<u32>()
+                    .map_err(internal)?;
+                let skew = r
+                    .parameters
+                    .get("maxClockSkewSeconds")
+                    .map(String::as_str)
+                    .unwrap_or("5")
+                    .parse::<u32>()
+                    .map_err(internal)?;
+                let node_timeout = r
+                    .parameters
+                    .get("nodeNotReadyTimeoutSeconds")
+                    .map(String::as_str)
+                    .unwrap_or("300")
+                    .parse::<u32>()
+                    .map_err(internal)?;
+                let max_age = r
+                    .parameters
+                    .get("maxCheckpointAgeSeconds")
+                    .map(String::as_str)
+                    .unwrap_or("900")
+                    .parse::<u32>()
+                    .map_err(internal)?;
+                if !(10..=120).contains(&lease)
+                    || skew < 1
+                    || skew >= lease
+                    || max_age == 0
+                    || !(10..=86400).contains(&node_timeout)
+                {
+                    return Err(Status::invalid_argument(
+                        "invalid automatic failover lease, skew, or checkpoint-age policy",
+                    ));
+                }
+                Some(FailoverPolicy {
+                    mode: "Automatic".into(),
+                    lease_duration_seconds: lease,
+                    max_clock_skew_seconds: skew,
+                    max_checkpoint_age_seconds: max_age,
+                    node_not_ready_timeout_seconds: node_timeout,
+                })
+            }
+            Some("automatic") => {
+                return Err(Status::invalid_argument(
+                    "automatic failover requires two replicas",
+                ));
+            }
+            Some(_) => {
+                return Err(Status::invalid_argument(
+                    "failover must be manual or automatic",
+                ));
+            }
+        };
         let mut desired = LocalReplicaVolume::new(
             &id,
             VolumeSpec {
                 request_name: r.name.clone(),
                 size_bytes: bytes,
                 node_id: topology,
+                writer_epoch: recovery.as_ref().map_or(1, |r| r.target_epoch),
                 delete_requested: false,
                 replica,
+                failover,
                 recovery,
                 retired_by: None,
             },
         );
+        desired.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            "localreplica.hann.in/provisioning-parameters-sha256".into(),
+            parameter_hash,
+        )]));
         desired.metadata.finalizers = Some(vec![crate::cluster::FINALIZER.into()]);
         let v = match self.volumes.create(&PostParams::default(), &desired).await {
             Ok(v) => v,
@@ -237,27 +363,17 @@ impl controller_server::Controller for Driver {
                     &p.backend_volume_id,
                 )
             })
+            || v.spec.writer_epoch != desired.spec.writer_epoch
+            || v.spec.failover != desired.spec.failover
             || v.spec.delete_requested
         {
             return Err(Status::already_exists(
                 "name exists with incompatible request",
             ));
         }
-        response(CreateVolumeResponse {
-            volume: Some(Volume {
-                volume_id: id,
-                capacity_bytes: v.spec.size_bytes as i64,
-                volume_context: std::collections::HashMap::from([(
-                    "node".into(),
-                    v.spec.node_id.clone(),
-                )]),
-                accessible_topology: vec![Topology {
-                    segments: std::collections::HashMap::from([(TOPOLOGY.into(), v.spec.node_id)]),
-                }],
-                content_source: None,
-            }),
-        })
+        response(created_volume(&v))
     }
+
     async fn delete_volume(
         &self,
         request: Request<DeleteVolumeRequest>,
@@ -412,5 +528,31 @@ impl controller_server::Controller for Driver {
         _request: Request<ControllerModifyVolumeRequest>,
     ) -> Result<Response<ControllerModifyVolumeResponse>, Status> {
         Err(Status::unimplemented("capability not supported"))
+    }
+}
+
+fn created_volume(v: &crate::cluster::LocalReplicaVolume) -> CreateVolumeResponse {
+    let mut nodes = vec![v.spec.node_id.clone()];
+    if v.spec.failover.is_some()
+        && let Some(r) = &v.spec.replica
+    {
+        nodes.push(r.node_id.clone());
+    }
+    CreateVolumeResponse {
+        volume: Some(Volume {
+            volume_id: v.metadata.name.clone().unwrap_or_default(),
+            capacity_bytes: v.spec.size_bytes as i64,
+            volume_context: std::collections::HashMap::new(),
+            accessible_topology: nodes
+                .into_iter()
+                .map(|node| Topology {
+                    segments: std::collections::HashMap::from([(
+                        crate::cluster::TOPOLOGY.into(),
+                        node,
+                    )]),
+                })
+                .collect(),
+            content_source: None,
+        }),
     }
 }

@@ -31,7 +31,7 @@ flowchart LR
 
 ## 进程与并发
 
-`localreplica-csi controller SOCKET` 提供 CSI Controller，使用 Kubernetes API 存取卷记录。当前部署只有一个 controller 副本，没有 leader election，不承诺横向扩容。
+`localreplica-csi controller SOCKET` 提供 CSI Controller，使用 Kubernetes API 存取卷记录。默认安装一个 controller；CSI provisioner 使用 leader election，接管协调器通过持久节点放弃事务及 CR/Lease 的 resourceVersion CAS 支持重复调谐和控制器中途重启。
 
 `localreplica-csi agent ROOT NODE SOCKET KUBELET_ROOT` 提供 CSI Node 和协调循环，持节点实例锁。Agent 管理操作经互斥锁串行化；各卷 NBD 会话在独立线程运行。网络发送在线程中执行，不在传输期间持有 Agent 管理锁。每卷一个发送任务、每节点最多两个发送任务；接收端按连接串行处理。
 
@@ -43,7 +43,7 @@ flowchart LR
 
 | 状态 | 权威来源 | 含义 |
 | --- | --- | --- |
-| 卷容量、所属节点、副本配置、恢复授权、退休关系 | Kubernetes `LocalReplicaVolume.spec` | 期望状态；位置和身份受 admission 不可变性保护 |
+| 卷容量、所属节点、副本配置、恢复授权、退休关系 | Kubernetes `LocalReplicaVolume.spec` | 期望状态；容量和请求身份不可变，位置仅允许受控 epoch+1 接管事务改变 |
 | 卷阶段、副本完整点、错误原因 | `LocalReplicaVolume.status` | 节点观察结果，可能滞后于本地提交 |
 | 设备预留、格式化、staging/publish、复制任务调度水位 | 节点 SQLite，WAL/FULL | 节点副作用与重试所需清单 |
 | 当前镜像链、完整恢复点、活动层 | 卷目录 `state.json` | 数据布局的本地已提交状态 |
@@ -53,7 +53,7 @@ flowchart LR
 
 Controller 没有本地持久数据库；节点仍需要保存不可由 Kubernetes 重建的数据提交与设备记录。SQLite 事务不覆盖镜像文件，Kubernetes status 也不能代替本地 fsync 或提交日志。当前没有统一的跨记录事务任务引擎。
 
-`volume_id` 标识数据卷，`writer_epoch` 区分写主权分支，`checkpoint_seq` 标识恢复点，`generation` 跟踪布局变化。恢复创建新的 CSI 卷 ID，并校验原数据身份、恢复点和 epoch。
+`volume_id` 标识数据卷，`writer_epoch` 区分写主权分支，`checkpoint_seq` 标识恢复点，`generation` 跟踪布局变化。人工恢复创建新 CSI 卷 ID；显式自动接管保留原 CSI/PV/PVC 身份，通过冻结恢复点和 epoch+1 事务改变主节点。两条路径都校验数据身份、恢复点和 epoch。
 
 ## 正常写入与复制
 
@@ -72,7 +72,7 @@ Controller 没有本地持久数据库；节点仍需要保存不可由 Kubernet
 
 活跃 NBD worker 的标记 `2` 表示正在执行写入，不能直接判为永久失败。worker 丢失后仍留下 `2`，或出现标记 `1`，则需要显式恢复；不能直接重新导出不确定活动层。干净卷的服务退出可能留下失效挂载，协调报告 `NeedsRemount`，通过 Pod 重建与 CSI 卸载/重挂载恢复。不会自动重启所有业务 Pod。
 
-接管要求操作者确认旧主已停止服务，并接受回滚。Node NotReady 和 Lease 超时不能证明隔离。Controller 将源卷退休到唯一恢复目标，目标从完整副本恢复并推进 epoch；重复请求不重复格式化或提升。旧节点返回后旧 PVC 被拒绝，新卷可以向它重新建立 follower。没有自动基础设施 fencing。
+接管要求操作者确认旧主已停止服务，并接受回滚。Node NotReady 和 Lease 超时不能证明隔离。Controller 将源卷退休到唯一恢复目标，目标从完整副本恢复并推进 epoch；重复请求不重复格式化或提升。旧节点返回后旧 PVC 被拒绝，新卷可以向它重新建立 follower。此段描述默认人工恢复。显式自动接管只依赖 Kubernetes 节点连续 NotReady/Unknown 超时和写 Lease 过期，通过撤销旧租约、冻结副本和 CAS 更新同一 CSI 卷的归属来重建工作负载与副本；这种协作式停写不证明物理隔离，详见[接管指南](guides/failover_zh.md)。
 
 删除由 finalizer 保护；主卷卸载与主/副本数据清理完成后才释放 LocalReplica 自己的保护，不移除其他控制器的 finalizer。节点离线时物理删除可能持续等待。Retain 保留数据，重新绑定与最终销毁是显式操作。
 

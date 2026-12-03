@@ -21,9 +21,13 @@ async fn main() -> Result<()> {
     let p = Path::new(&a[1]);
     match a[0].as_str() {
         "controller" if a.len() == 2 => {
-            localreplica_csi::driver::Driver::controller(kube::Client::try_default().await?)
-                .serve(p)
-                .await?;
+            let driver =
+                localreplica_csi::driver::Driver::controller(kube::Client::try_default().await?);
+            let mut coordinator = tokio::spawn(driver.clone().reconcile_failovers());
+            tokio::select! {
+                result=driver.serve(p)=>{coordinator.abort();result?;},
+                result=&mut coordinator=>{return Err(io::Error::other(format!("failover coordinator stopped: {result:?}")).into());}
+            }
         }
         "agent" if a.len() == 5 => {
             let agent = localreplica_csi::agent::Agent::open(p, &a[2], Path::new(&a[4]))?;

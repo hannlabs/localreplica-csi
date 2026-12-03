@@ -297,3 +297,20 @@ fn mounted_rolling_requests_coalesce_without_interrupting_writes() -> Result<()>
     assert_eq!(rt.block_on(Volume::open(&dst)?.read(0, 512))?, vec![7; 512]);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn expired_writer_lease_closes_idle_exporter() -> Result<()> {
+    use std::{os::unix::net::UnixStream, sync::Arc, time::Duration};
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("fenced");
+    let volume = Volume::init(&root, 8 << 20)?;
+    let (server, _client) = UnixStream::pair()?;
+    let lease = Arc::new(
+        localreplica_csi::kubernetes::writer_lease::WriterLease::new(Duration::from_millis(50)),
+    );
+    let result = localreplica_csi::nbd::serve_fenced(server, volume, lease).await;
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("self-fenced"), "{err:?}");
+    assert!(Volume::open(&root).is_ok());
+    Ok(())
+}
