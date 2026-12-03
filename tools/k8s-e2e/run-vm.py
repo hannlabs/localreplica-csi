@@ -23,6 +23,9 @@ if a.tls_directory:
    spec=item['spec']['template']['spec'];spec['volumes'].append({'name':'tls','secret':{'secretName':'localreplica-node-tls','defaultMode':256}})
    driver=spec['containers'][0];driver['env'].append({'name':'LOCALREPLICA_TLS_DIR','value':'/certs'});driver['volumeMounts'].append({'name':'tls','mountPath':'/certs','readOnly':True})
   if item['kind']=='StorageClass':item['parameters']={'replicas':'2','replicaIntervalSeconds':'5'}
+if not a.tls_directory:
+ for item in items:
+  if item['kind']=='StorageClass':item['parameters']={'replicas':'1'}
 if a.controller_node:
  for item in items:
   if item['kind']=='Deployment':item['spec']['template']['spec']['nodeSelector']={'kubernetes.io/hostname':a.controller_node}

@@ -4,7 +4,7 @@ English | [简体中文](README_zh.md)
 
 Kubernetes CSI storage with local I/O and asynchronous snapshot replication.
 
-A storage component for Linux Kubernetes: workloads read and write a local qcow2 block device while complete snapshots are asynchronously replicated to another node. If the primary node fails, the volume can be recovered from the last complete replica through a controlled recovery process.
+A storage component for Linux Kubernetes: workloads read and write a local qcow2 block device while complete snapshots are asynchronously replicated to other storage nodes. If the primary node fails, the volume can be recovered from the last complete replica through a controlled recovery process.
 
 **Current stage: development and validation; unreleased and not production-ready.** Recovery may roll back acknowledged writes that have not yet been replicated, and requires the operator to confirm that the previous primary has been fenced. The replication interval is not a bound on potential data loss.
 
@@ -34,7 +34,7 @@ Pod → ext4 → Linux NBD → Local active qcow2 image
 
 A single `localreplica-csi` binary provides the controller, node agent, and diagnostic CLI. Kubernetes stores the desired volume placement, replica policy, and recovery authorization; nodes store images, commit records, and device inventories. Normal PVC usage does not require chaining internal CLI commands.
 
-The component supports ext4, a single writer on one node, and one or two data replicas. Volume capacity follows the PVC request and image format limits, without an artificial 1 GiB cap. Installation defaults to one replica; two replicas require node identity configuration, as described in the installation guide.
+The component supports ext4, a single writer on one node, and 1–64 total data copies on distinct nodes. Volume capacity follows the PVC request and image format limits, without an artificial 1 GiB cap. The global default is two copies (one primary and one follower), with per-PVC annotation and StorageClass overrides; see [replica configuration](docs/guides/replicas_zh.md) (currently Chinese only). Multiple copies require node identity configuration.
 
 ## Build locally
 

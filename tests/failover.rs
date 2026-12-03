@@ -91,6 +91,15 @@ impl ApiServer {
                     json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":objects.iter().filter(|(k,_)|k.starts_with(&format!("{PODS}/"))).map(|(_,v)|v).collect::<Vec<_>>()})
                 } else if method == "GET" {
                     objects.get(&path).cloned().unwrap_or_else(||{code=404;json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","message":"not found","code":404})})
+                } else if method == "POST" {
+                    let name = patch["metadata"]["name"].as_str().unwrap();
+                    let key = format!("{path}/{name}");
+                    assert!(!objects.contains_key(&key));
+                    let mut object = patch.clone();
+                    object["metadata"]["resourceVersion"] = "1".into();
+                    object["metadata"]["uid"] = format!("uid-{name}").into();
+                    objects.insert(key, object.clone());
+                    object
                 } else if method == "PATCH" {
                     let key = path.strip_suffix("/status").unwrap_or(&path).to_owned();
                     let object = objects.get_mut(&key).unwrap();
@@ -168,10 +177,14 @@ struct Environment(Vec<(&'static str, Option<std::ffi::OsString>)>);
 impl Environment {
     fn new() -> Self {
         Self(
-            ["LOCALREPLICA_TLS_DIR", "LOCALREPLICA_NAMESPACE"]
-                .into_iter()
-                .map(|k| (k, std::env::var_os(k)))
-                .collect(),
+            [
+                "LOCALREPLICA_TLS_DIR",
+                "LOCALREPLICA_NAMESPACE",
+                "LOCALREPLICA_DEFAULT_REPLICAS",
+            ]
+            .into_iter()
+            .map(|k| (k, std::env::var_os(k)))
+            .collect(),
         )
     }
     fn set(&self, key: &str, value: impl AsRef<std::ffi::OsStr>) {
@@ -470,4 +483,329 @@ async fn same_pvc_recovery_is_reentrant_rebuilds_and_can_fail_over_twice() {
             .is_err()
     );
     assert_eq!(server.get(LEASE)["spec"]["holderIdentity"], "a:3");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_claim_overrides_storage_class_and_global_default_without_changing_existing_volumes() {
+    use localreplica_csi::csi::{
+        CapacityRange, CreateVolumeRequest, Topology, TopologyRequirement, VolumeCapability,
+        controller_server::Controller, volume_capability,
+    };
+    let env = Environment::new();
+    env.set("LOCALREPLICA_NAMESPACE", NS);
+    env.set("LOCALREPLICA_DEFAULT_REPLICAS", "2");
+    let t = tempfile::tempdir().unwrap();
+    env.set("LOCALREPLICA_TLS_DIR", t.path());
+    for name in ["a", "b", "c"] {
+        let cert = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+        std::fs::write(
+            t.path().join(format!("{name}.pem")),
+            cert.serialize_pem().unwrap(),
+        )
+        .unwrap();
+    }
+    let api = ApiServer::new();
+    let driver = Driver::controller(api.client());
+    api.set("/api/v1/nodes",json!({"apiVersion":"v1","kind":"NodeList","metadata":{},"items":[node("a",true),node("b",true),node("c",true)]}));
+    let base = CreateVolumeRequest {
+        capacity_range: Some(CapacityRange {
+            required_bytes: 8388608,
+            limit_bytes: 8388608,
+        }),
+        volume_capabilities: vec![VolumeCapability {
+            access_type: Some(volume_capability::AccessType::Mount(Default::default())),
+            access_mode: Some(volume_capability::AccessMode {
+                mode: volume_capability::access_mode::Mode::SingleNodeWriter as i32,
+            }),
+        }],
+        accessibility_requirements: Some(TopologyRequirement {
+            preferred: vec![Topology {
+                segments: std::collections::HashMap::from([(
+                    "localreplica.csi.hann.in/node".into(),
+                    "a".into(),
+                )]),
+            }],
+            requisite: ["a", "b", "c"]
+                .into_iter()
+                .map(|n| Topology {
+                    segments: std::collections::HashMap::from([(
+                        "localreplica.csi.hann.in/node".into(),
+                        n.into(),
+                    )]),
+                })
+                .collect(),
+        }),
+        ..Default::default()
+    };
+    let mut request = base.clone();
+    request.name = "default-two".into();
+    let two = driver
+        .create_volume(tonic::Request::new(request.clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .volume
+        .unwrap();
+    assert_eq!(two.volume_context["replicas"], "2");
+    // Changing the global default affects new claims only; retry is idempotent.
+    env.set("LOCALREPLICA_DEFAULT_REPLICAS", "3");
+    assert_eq!(
+        driver
+            .create_volume(tonic::Request::new(request))
+            .await
+            .unwrap()
+            .into_inner()
+            .volume
+            .unwrap()
+            .volume_context["replicas"],
+        "2"
+    );
+    let mut request = base.clone();
+    request.name = "default-three".into();
+    let three = driver
+        .create_volume(tonic::Request::new(request))
+        .await
+        .unwrap()
+        .into_inner()
+        .volume
+        .unwrap();
+    assert_eq!(three.volume_context["replicas"], "3");
+    let volume: LocalReplicaVolume =
+        serde_json::from_value(api.get(&CR.replace("vol-test", &three.volume_id))).unwrap();
+    assert_eq!(
+        volume
+            .spec
+            .followers()
+            .map(|p| p.node_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b", "c"]
+    );
+    let mut request = base.clone();
+    request.name = "sc-one".into();
+    request.parameters.insert("replicas".into(), "1".into());
+    request
+        .parameters
+        .insert("failover".into(), "automatic".into());
+    assert_eq!(
+        driver
+            .create_volume(tonic::Request::new(request))
+            .await
+            .unwrap()
+            .into_inner()
+            .volume
+            .unwrap()
+            .volume_context["replicas"],
+        "1"
+    );
+    api.set("/api/v1/namespaces/app/persistentvolumeclaims/claim",json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"claim","namespace":"app","uid":"claim-uid","resourceVersion":"1","annotations":{"localreplica.hann.in/replicas":"3"}}}));
+    let mut request = base.clone();
+    request.name = "claim-three".into();
+    request.parameters = std::collections::HashMap::from([
+        ("replicas".into(), "1".into()),
+        ("csi.storage.k8s.io/pvc/name".into(), "claim".into()),
+        ("csi.storage.k8s.io/pvc/namespace".into(), "app".into()),
+        ("csi.storage.k8s.io/pvc/uid".into(), "claim-uid".into()),
+    ]);
+    assert_eq!(
+        driver
+            .create_volume(tonic::Request::new(request.clone()))
+            .await
+            .unwrap()
+            .into_inner()
+            .volume
+            .unwrap()
+            .volume_context["replicas"],
+        "3"
+    );
+    api.edit(
+        "/api/v1/namespaces/app/persistentvolumeclaims/claim",
+        json!({"metadata":{"annotations":{"localreplica.hann.in/replicas":"1"}}}),
+    );
+    assert_eq!(
+        driver
+            .create_volume(tonic::Request::new(request))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::AlreadyExists
+    );
+    let mut request = base;
+    request.name = "too-many".into();
+    request.parameters.insert("replicas".into(), "4".into());
+    assert_eq!(
+        driver
+            .create_volume(tonic::Request::new(request))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::ResourceExhausted
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failover_can_promote_additional_follower_and_preserves_all_copy_members() {
+    let env = Environment::new();
+    env.set("LOCALREPLICA_NAMESPACE", NS);
+    let t = tempfile::tempdir().unwrap();
+    env.set("LOCALREPLICA_TLS_DIR", t.path());
+    for name in ["b", "c"] {
+        let cert = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+        std::fs::write(
+            t.path().join(format!("{name}.pem")),
+            cert.serialize_pem().unwrap(),
+        )
+        .unwrap();
+    }
+    let api = ApiServer::new();
+    let driver = Driver::controller(api.client());
+    let now = localreplica_csi::replication_runtime::now();
+    let b = json!({"node_id":"b","address":"10.0.0.2:7443","server_name":"b","primary_certificate_sha256":"f".repeat(64),"interval_seconds":5});
+    let mut c = b.clone();
+    c["node_id"] = "c".into();
+    c["server_name"] = "c".into();
+    c["address"] = "10.0.0.3:7443".into();
+    let state = json!({"phase":"Synced","node_id":"c","checkpoint_seq":10,"checkpoint_created_at":now-10,"writer_epoch":1,"backend_volume_id":"backend","observed_at":0,"reason":""});
+    api.set(CR,json!({"apiVersion":"storage.localreplica.hann.in/v1alpha1","kind":"LocalReplicaVolume","metadata":{"name":"vol-test","namespace":NS,"uid":"volume-uid","resourceVersion":"1"},"spec":{"request_name":"pvc-stable","size_bytes":8388608,"node_id":"a","writer_epoch":1,"replica":b,"additional_replicas":[c],"failover":{"mode":"Automatic","lease_duration_seconds":30,"max_clock_skew_seconds":5,"max_checkpoint_age_seconds":900,"node_not_ready_timeout_seconds":60}},"status":{"phase":"Staged","observed_node":"a","reason":"","replica_statuses":{"c":state}}}));
+    api.set(LEASE,json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"writer-vol-test","namespace":NS,"resourceVersion":"1"},"spec":{"holderIdentity":"a:1","leaseDurationSeconds":30,"renewTime":"2000-01-01T00:00:00.000000Z"}}));
+    let pv=serde_json::from_value(json!({"metadata":{"name":"pv-stable"},"spec":{"csi":{"driver":"localreplica.csi.hann.in","volumeHandle":"vol-test"},"claimRef":{"name":"data","namespace":"app","uid":"pvc-uid"}}})).unwrap();
+    let mut older = state.clone();
+    older["node_id"] = "b".into();
+    older["checkpoint_seq"] = 8.into();
+    api.edit(CR, json!({"status":{"replica_statuses":{"b":older}}}));
+    let nodes = vec![node("a", false), node("b", true), node("c", true)];
+    assert_eq!(
+        localreplica_csi::kubernetes::failover_controller::select_follower(
+            &api.volume(),
+            &nodes,
+            &pv,
+            now
+        )
+        .unwrap()
+        .node_id,
+        "c"
+    );
+    let unavailable = vec![node("a", false), node("b", true), node("c", false)];
+    assert_eq!(
+        localreplica_csi::kubernetes::failover_controller::select_follower(
+            &api.volume(),
+            &unavailable,
+            &pv,
+            now
+        )
+        .unwrap()
+        .node_id,
+        "b"
+    );
+    driver
+        .reconcile_failover_volume(&api.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    assert_eq!(api.volume().status.unwrap().failover.unwrap().to_node, "c");
+    driver
+        .reconcile_failover_volume(&api.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    api.edit(
+        CR,
+        json!({"status":{"replica_statuses":{"c":{"phase":"Frozen"}}}}),
+    );
+    driver
+        .reconcile_failover_volume(&api.volume(), &nodes, &pv)
+        .await
+        .unwrap();
+    let v = api.volume();
+    assert_eq!(v.spec.node_id, "c");
+    assert_eq!(v.spec.replica_count(), 3);
+    assert_eq!(v.spec.writer_epoch, 2);
+    assert_eq!(
+        v.spec
+            .followers()
+            .map(|p| p.node_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+    assert!(v.spec.followers().all(|p| p.primary_certificate_sha256
+        == v.spec.replica.as_ref().unwrap().primary_certificate_sha256));
+    assert!(!v.spec.recovery.as_ref().unwrap().operator_fenced);
+    // A second failure may occur while the original failed node is still away.
+    // A fresh new-epoch follower can take over without waiting for full rebuild.
+    lease_api::renew(
+        &kube::Api::namespaced(api.client(), NS),
+        "vol-test",
+        "c",
+        2,
+        30,
+        Some(1),
+        Some("volume-uid"),
+    )
+    .await
+    .unwrap();
+    api.edit(CR,json!({"status":{"phase":"Staged","observed_node":"c","replica_statuses":{"b":{"node_id":"b","phase":"Synced","writer_epoch":2,"checkpoint_seq":11,"checkpoint_created_at":now,"backend_volume_id":"backend","observed_at":0,"reason":""}}}}));
+    let active = vec![node("a", false), node("b", true), node("c", true)];
+    driver
+        .reconcile_failover_volume(&api.volume(), &active, &pv)
+        .await
+        .unwrap();
+    assert_eq!(
+        api.volume().status.unwrap().failover.unwrap().phase,
+        "Rebuilding"
+    );
+    let failed = vec![node("a", false), node("b", true), node("c", false)];
+    api.edit(
+        LEASE,
+        json!({"spec":{"renewTime":"2000-01-01T00:00:00.000000Z"}}),
+    );
+    driver
+        .reconcile_failover_volume(&api.volume(), &failed, &pv)
+        .await
+        .unwrap();
+    assert_eq!(
+        api.volume()
+            .status
+            .as_ref()
+            .unwrap()
+            .failover
+            .as_ref()
+            .unwrap()
+            .to_node,
+        "b"
+    );
+    // Before token revocation the current assigned writer is still authorized,
+    // even though status now describes the following handoff attempt.
+    let current = Driver {
+        node: "c".into(),
+        client: api.client(),
+        volumes: kube::Api::namespaced(api.client(), NS),
+        agent: None,
+        controller: false,
+    };
+    current.validate_recovery(&api.volume()).await.unwrap();
+    driver
+        .reconcile_failover_volume(&api.volume(), &failed, &pv)
+        .await
+        .unwrap();
+    assert!(current.validate_recovery(&api.volume()).await.is_err());
+    api.edit(
+        CR,
+        json!({"status":{"replica_statuses":{"b":{"phase":"Frozen"}}}}),
+    );
+    driver
+        .reconcile_failover_volume(&api.volume(), &failed, &pv)
+        .await
+        .unwrap();
+    assert_eq!(api.volume().spec.writer_epoch, 3);
+    assert_eq!(api.volume().spec.node_id, "b");
+    assert_eq!(api.volume().spec.replica_count(), 3);
+    let mut deleting = v.clone();
+    deleting.status.as_mut().unwrap().replica_statuses.insert("a".into(),serde_json::from_value(json!({"node_id":"a","phase":"Deleted","checkpoint_seq":0,"checkpoint_created_at":0,"writer_epoch":2,"backend_volume_id":"backend","observed_at":0,"reason":""})).unwrap());
+    assert!(!deleting.all_followers_deleted());
+    let mut state = deleting.status.as_ref().unwrap().replica_statuses["a"].clone();
+    state.node_id = "b".into();
+    deleting
+        .status
+        .as_mut()
+        .unwrap()
+        .replica_statuses
+        .insert("b".into(), state);
+    assert!(deleting.all_followers_deleted());
 }

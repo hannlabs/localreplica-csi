@@ -66,7 +66,7 @@ operation 包括 `nbd_read/write/flush/zero/other`、离线 `snapshot/compact/gc
 
 ## 告警默认值与处置
 
-[31 条规则](../../deploy/monitoring/alerts.yaml)使用 `for` 降低短暂抖动的噪声。默认副本周期为 30 秒，年龄阈值应按可接受回滚范围调整；修改复制周期不会自动放宽告警。
+[32 条规则](../../deploy/monitoring/alerts.yaml)使用 `for` 降低短暂抖动的噪声。默认副本周期为 30 秒，年龄阈值应按可接受回滚范围调整；修改复制周期不会自动放宽告警。
 
 | 场景 | 默认触发 | 处置 |
 | --- | --- | --- |
@@ -100,6 +100,8 @@ promtool check rules deploy/monitoring/alerts.yaml
 promtool test rules deploy/monitoring/alerts.test.yaml
 ```
 
-已使用 promtool 2.53.3 校验规则及场景。测试包含真实回环 HTTP、分段请求、指标格式、缓存新鲜度、必需清单字段验证、重试不刷新时间、损坏布局隔离、锁争用，以及 16 组 PromQL 触发/恢复场景。规则遵循 [Prometheus 告警规则](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)；[promtool 规则测试](https://prometheus.io/docs/prometheus/latest/configuration/unit_testing_rules/)用于验证实际表达式，不只是 YAML 解析。
+已使用 promtool 2.53.3 校验规则及场景。测试包含真实回环 HTTP、分段请求、指标格式、缓存新鲜度、必需清单字段验证、重试不刷新时间、损坏布局隔离、锁争用，以及 17 组 PromQL 触发/恢复场景。规则遵循 [Prometheus 告警规则](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)；[promtool 规则测试](https://prometheus.io/docs/prometheus/latest/configuration/unit_testing_rules/)用于验证实际表达式，不只是 YAML 解析。
 
 自动接管新增 writer epoch、failover phase、接管恢复点序列和起始时间；PV/PVC annotation 同步主副位置及恢复点。`LocalReplicaFailoverBlocked` 在接管等待 5 分钟后 critical，`LocalReplicaReplicaRebuildPending` 在新副本重建等待 10 分钟后 warning。排查与超时交接语义见[接管指南](failover_zh.md)。
+
+多副本增加 desired/synced 数量、每从节点的状态与恢复点指标，并提供 `LocalReplicaRedundancyDegraded` 告警；字段语义见[副本配置](replicas_zh.md)。

@@ -19,7 +19,7 @@
 2. **节点放弃与交接**：连续 NotReady/Unknown 达到超时，先记录包含 Node UID、故障起始时间和 source epoch 的 Abandoning 事务，再通过 CAS 将旧 writer Lease 改为撤销令牌。接收端撤销旧复制权限、排空传输并报告 Frozen；控制器随后提升副本。提交撤租后即使旧节点恢复 Ready，仍完成既定交接，避免在两个写主之间来回切换。
 3. **工作负载与副本重建**：更新归属后，控制器只删除旧节点上属于该 PVC、由 ReplicaSet/StatefulSet 管理的单 PVC Pod，删除带 UID/resourceVersion 前置条件，由原工作负载控制器创建替代 Pod。旧主返回后停止争夺主权，将旧分支隔离到 `volumes/<id>.retired-epoch-N`，从新主接收新的 `replicas/<id>-epoch-N`。不自动回切。
 
-状态路径为 WaitingForNode → Abandoning → Freezing → Recovering → Rebuilding → Complete。撤租后、归属提交前或提交后重启控制器，都按持久事务继续；不会因重试重复提升 epoch。恢复后尚无新完整副本时为 Rebuilding，确认当前 epoch 的副本后为 Complete。
+状态路径为 WaitingForNode → Abandoning → Freezing → Recovering → Rebuilding → Complete。撤租后、归属提交前或提交后重启控制器，都按持久事务继续；不会因重试重复提升 epoch。恢复后尚无新完整副本时为 Rebuilding，确认当前 epoch 的所有请求副本后为 Complete。
 
 裸 Pod、多 PVC 应用、多个工作负载控制器共享同一 PVC，以及固定在旧节点的调度约束需要人工处理。不会修改应用 finalizer 或给整个节点添加 out-of-service taint。
 
@@ -65,3 +65,5 @@ PV/PVC annotations 展示主、副节点、replica-phase、checkpoint-sequence�
 本地集成测试覆盖短暂 NotReady、Ready 恢复后重新计时、持续异常后交接、过期/续租 Lease 竞争、冻结门槛、控制器重启、同一 PVC 多次接管和旧节点 Stage/Publish 拒绝。真实 qcow2 文件测试验证回滚、旧分支保留和重建。
 
 CI 的 `failover` 双 QEMU 场景保留旧 VM 运行，仅断开其虚拟网卡：短暂异常不迁移，持续异常到达超时后自动接管；验证同一 PVC/PV/volumeHandle 与文件校验和，并在旧 VM 返回后检查副本重建。场景代码存在不代表当前构建已通过，以实际 report.json 和 Actions 结果为准。
+
+多个从节点时，接管会选择合格候选中最新的完整恢复点，并在事务开始后固定目标；所有成员从新主重建到新 epoch。详见[多副本配置](replicas_zh.md)。

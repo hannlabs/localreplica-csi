@@ -13,3 +13,5 @@ pub mod writer_lease;
 
 pub mod failover_controller;
 pub mod topology;
+
+pub mod replica_config;

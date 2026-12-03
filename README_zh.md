@@ -4,7 +4,7 @@
 
 Kubernetes CSI storage with local I/O and asynchronous snapshot replication.
 
-面向 Linux Kubernetes 的本地存储组件：业务读写本机 qcow2 块设备，后台将完整快照异步复制到另一个节点；主节点故障后，可从最后完整副本受控恢复。
+面向 Linux Kubernetes 的本地存储组件：业务读写本机 qcow2 块设备，后台将完整快照异步复制到其他存储节点；主节点故障后，可从最后完整副本受控恢复。
 
 **当前阶段：开发验证，尚未发布或生产就绪。** 接管允许回滚已确认但未复制的写入，需要操作者确认旧主已隔离。复制周期不等于最大数据损失时间。
 
@@ -32,7 +32,7 @@ Pod → ext4 → Linux NBD → 本地活动 qcow2
 
 一个 `localreplica-csi` 二进制提供 controller、node agent 和诊断 CLI。Kubernetes 保存卷的期望位置、副本策略和恢复授权；节点保存镜像、提交记录和设备清单。普通 PVC 使用不需要串联内部 CLI。
 
-支持 ext4、单节点写者、1 或 2 个数据副本。卷容量遵循 PVC 请求及格式表示范围，不设 1 GiB 产品上限。默认安装为单副本；双副本必须配置节点身份，详见安装指南。
+支持 ext4、单节点写者、不同节点上的 1..64 份数据。卷容量遵循 PVC 请求及格式表示范围，不设 1 GiB 产品上限。全局默认 2 份（一主一从），支持 PVC annotation 和 StorageClass 覆盖；多副本必须配置节点身份，详见[副本配置](docs/guides/replicas_zh.md)。
 
 ## 本地构建
 

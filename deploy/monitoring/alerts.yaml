@@ -335,3 +335,12 @@ groups:
     annotations:
       summary: LocalReplica workload recovered without a replacement replica
       description: The promoted writer is serving but redundancy has not recovered. Return or replace the abandoned node under the recovery procedure and verify the new epoch is synced.
+  - alert: LocalReplicaRedundancyDegraded
+    expr: (localreplica_volume_replica_count_synced < localreplica_volume_replica_count_desired - 1) and on (cluster, namespace, node, volume) (localreplica_volume_delete_requested == 0) and on (cluster, namespace, node, volume) (localreplica_volume_retired == 0)
+    for: 5m
+    labels:
+      severity: warning
+      component: localreplica-csi
+    annotations:
+      summary: LocalReplica has fewer synced followers than requested
+      description: Inspect per-follower state and checkpoint age. Healthy followers continue replicating while unavailable followers catch up independently.

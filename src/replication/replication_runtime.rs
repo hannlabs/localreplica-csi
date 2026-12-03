@@ -57,10 +57,25 @@ impl Runtime {
         Ok(self.replica_root.join(id))
     }
     pub fn receive_state(&self, id: &str, volume: &LocalReplicaVolume) -> Result<ReplicaStatus> {
-        let policy = volume
+        let node = volume
             .spec
             .replica
             .as_ref()
+            .ok_or_else(|| error("replica policy missing"))?
+            .node_id
+            .clone();
+        self.receive_state_on(id, volume, &node)
+    }
+    pub fn receive_state_on(
+        &self,
+        id: &str,
+        volume: &LocalReplicaVolume,
+        node: &str,
+    ) -> Result<ReplicaStatus> {
+        let policy = volume
+            .spec
+            .followers()
+            .find(|p| p.node_id == node)
             .ok_or_else(|| error("replica policy missing"))?;
         let root = if volume.spec.failover.is_some() {
             self.replica_root
@@ -130,13 +145,22 @@ impl Runtime {
         })
     }
     pub fn spawn(&mut self, id: &str, root: PathBuf, policy: crate::cluster::ReplicaPolicy) {
+        self.spawn_many(id, root, vec![policy]);
+    }
+    pub fn spawn_many(
+        &mut self,
+        id: &str,
+        root: PathBuf,
+        policies: Vec<crate::cluster::ReplicaPolicy>,
+    ) {
         let tls = self.tls.clone();
         let key = id.to_string();
         let task = key.clone();
         self.jobs.insert(
             key,
             thread::spawn(move || {
-                crate::replica::replicate(&root, &task, &policy, &tls).map_err(|e| e.to_string())
+                crate::replica::replicate_many(&root, &task, &policies, &tls)
+                    .map_err(|e| e.to_string())
             }),
         );
     }

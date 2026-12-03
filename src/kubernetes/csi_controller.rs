@@ -17,7 +17,7 @@ impl controller_server::Controller for Driver {
         if !self.controller {
             return Err(Status::failed_precondition("controller role required"));
         }
-        let r = request.into_inner();
+        let mut r = request.into_inner();
         if r.name.is_empty()
             || r.volume_capabilities.is_empty()
             || r.volume_content_source.is_some()
@@ -33,6 +33,43 @@ impl controller_server::Controller for Driver {
         let bytes = crate::capacity::requested(range.required_bytes, range.limit_bytes)
             .map_err(|e| Status::out_of_range(e.to_string()))?;
         let id = format!("vol-{:x}", Sha256::digest(r.name.as_bytes()))[..52].to_string();
+        if r.parameters
+            .contains_key("csi.storage.k8s.io/pvc/namespace")
+            != r.parameters.contains_key("csi.storage.k8s.io/pvc/name")
+        {
+            return Err(Status::invalid_argument(
+                "PVC namespace and name metadata must be supplied together",
+            ));
+        }
+        let pvc = if let (Some(ns), Some(name)) = (
+            r.parameters.get("csi.storage.k8s.io/pvc/namespace"),
+            r.parameters.get("csi.storage.k8s.io/pvc/name"),
+        ) {
+            let claim = kube::Api::<k8s_openapi::api::core::v1::PersistentVolumeClaim>::namespaced(
+                self.client.clone(),
+                ns,
+            )
+            .get(name)
+            .await
+            .map_err(internal)?;
+            let expected_uid = r
+                .parameters
+                .get("csi.storage.k8s.io/pvc/uid")
+                .map(String::as_str)
+                .or_else(|| r.name.strip_prefix("pvc-"));
+            if expected_uid.is_some_and(|uid| claim.metadata.uid.as_deref() != Some(uid)) {
+                return Err(Status::failed_precondition("PVC identity changed"));
+            }
+            claim
+                .metadata
+                .annotations
+                .and_then(|a| a.get("localreplica.hann.in/replicas").cloned())
+        } else {
+            None
+        };
+        if let Some(value) = pvc.as_ref() {
+            r.parameters.insert("replicas".into(), value.clone());
+        }
         let sorted_parameters: std::collections::BTreeMap<_, _> = r.parameters.iter().collect();
         let parameter_hash = format!(
             "{:x}",
@@ -57,16 +94,11 @@ impl controller_server::Controller for Driver {
                 }
                 return response(created_volume(&existing));
             }
-            if existing.spec.writer_epoch > 1
-                && existing
-                    .spec
-                    .recovery
-                    .as_ref()
-                    .is_some_and(|p| p.source_volume == id)
-            {
-                return Err(Status::already_exists("provisioning parameters changed"));
-            }
+            return Err(Status::already_exists(
+                "provisioning parameters or PVC replica annotation changed; replica count is fixed at creation",
+            ));
         }
+
         let topology = r
             .accessibility_requirements
             .as_ref()
@@ -81,91 +113,52 @@ impl controller_server::Controller for Driver {
             .ok_or_else(|| {
                 Status::invalid_argument("node topology required; use WaitForFirstConsumer")
             })?;
-        let replicas = r
-            .parameters
-            .get("replicas")
-            .map(String::as_str)
-            .unwrap_or("1");
-        let replica = match replicas {
-            "1" => None,
-            "2" => {
-                let directory = std::env::var_os("LOCALREPLICA_TLS_DIR").ok_or_else(|| {
-                    Status::failed_precondition("replication TLS directory is not configured")
-                })?;
-                let directory = std::path::Path::new(&directory);
-                let primary =
-                    crate::replica::TlsFiles::for_node(directory, &topology).map_err(internal)?;
-                let fingerprint = primary.fingerprint().map_err(internal)?;
-                let nodes = kube::Api::<k8s_openapi::api::core::v1::Node>::all(self.client.clone())
-                    .list(&kube::api::ListParams::default())
-                    .await
-                    .map_err(internal)?;
-                let mut candidates: Vec<_> = nodes
-                    .into_iter()
-                    .filter(|n| n.metadata.name.as_deref() != Some(&topology))
-                    .collect();
-                candidates.sort_by_key(|n| n.metadata.name.clone());
-                candidates.retain(|n| {
-                    let Some(requirements) = r
-                        .accessibility_requirements
-                        .as_ref()
-                        .filter(|t| !t.requisite.is_empty())
-                    else {
-                        return true;
-                    };
-                    requirements
-                        .requisite
-                        .iter()
-                        .any(|t| t.segments.get(TOPOLOGY) == n.metadata.name.as_ref())
-                });
-                let (node, ip) = candidates
-                    .into_iter()
-                    .find_map(|n| {
-                        let name = n.metadata.name?;
-                        let tls = crate::replica::TlsFiles::for_node(directory, &name).ok()?;
-                        if !tls.cert.exists() {
-                            return None;
-                        }
-                        let address = n
-                            .status?
-                            .addresses?
-                            .into_iter()
-                            .find(|a| a.type_ == "InternalIP")?
-                            .address;
-                        Some((name, address))
-                    })
-                    .ok_or_else(|| {
-                        Status::resource_exhausted(
-                            "no distinct replica node with configured certificate",
-                        )
-                    })?;
-                let ip: std::net::IpAddr = ip.parse().map_err(internal)?;
-                let interval = r
-                    .parameters
-                    .get("replicaIntervalSeconds")
-                    .map(|v| v.parse::<u64>())
-                    .transpose()
-                    .map_err(internal)?
-                    .unwrap_or(30);
-                if !(1..=3600).contains(&interval) {
-                    return Err(Status::invalid_argument(
-                        "replica interval must be 1..3600 seconds",
-                    ));
-                }
-                Some(crate::cluster::ReplicaPolicy {
-                    node_id: node.clone(),
-                    address: std::net::SocketAddr::new(ip, 7443).to_string(),
-                    server_name: node,
-                    primary_certificate_sha256: fingerprint,
-                    interval_seconds: interval,
-                })
-            }
-            _ => {
+        let count = super::replica_config::count(
+            pvc.as_deref(),
+            r.parameters.get("replicas").map(String::as_str),
+            std::env::var("LOCALREPLICA_DEFAULT_REPLICAS")
+                .ok()
+                .as_deref(),
+        )
+        .map_err(Status::invalid_argument)?;
+        let mut followers = Vec::new();
+        if count > 1 {
+            let directory = std::env::var_os("LOCALREPLICA_TLS_DIR").ok_or_else(|| {
+                Status::failed_precondition("replication TLS directory is not configured")
+            })?;
+            let directory = std::path::Path::new(&directory);
+            let fingerprint = crate::replica::TlsFiles::for_node(directory, &topology)
+                .and_then(|f| f.fingerprint())
+                .map_err(internal)?;
+            let nodes = kube::Api::<k8s_openapi::api::core::v1::Node>::all(self.client.clone())
+                .list(&kube::api::ListParams::default())
+                .await
+                .map_err(internal)?;
+            let interval = r
+                .parameters
+                .get("replicaIntervalSeconds")
+                .map(|v| v.parse::<u64>())
+                .transpose()
+                .map_err(internal)?
+                .unwrap_or(30);
+            if !(1..=3600).contains(&interval) {
                 return Err(Status::invalid_argument(
-                    "only one or two copies are supported",
+                    "replica interval must be 1..3600 seconds",
                 ));
             }
-        };
+            followers = super::replica_config::place(
+                &nodes.items,
+                &topology,
+                count,
+                directory,
+                r.accessibility_requirements.as_ref(),
+                &fingerprint,
+                interval,
+            )
+            .map_err(Status::resource_exhausted)?;
+        }
+        let replica = followers.first().cloned();
+        let additional_replicas = followers.into_iter().skip(1).collect::<Vec<_>>();
         let recovery = if let Some(source_id) = r.parameters.get("recoverySource") {
             if !crate::cluster::valid_id(source_id)
                 || r.parameters.get("fenceAcknowledgement").map(String::as_str)
@@ -188,20 +181,13 @@ impl controller_server::Controller for Driver {
                     "recovery source deleting or capacity mismatch",
                 ));
             }
-            if source
-                .spec
-                .replica
-                .as_ref()
-                .is_none_or(|p| p.node_id != topology)
-            {
+            if source.spec.followers().all(|p| p.node_id != topology) {
                 return Err(Status::failed_precondition(
                     "recovery must be placed on the assigned replica node",
                 ));
             }
             let state = source
-                .status
-                .as_ref()
-                .and_then(|s| s.replica.as_ref())
+                .follower_status(&topology)
                 .filter(|s| matches!(s.phase.as_str(), "Synced" | "Frozen") && s.checkpoint_seq > 0)
                 .ok_or_else(|| Status::failed_precondition("no complete replica is available"))?;
             if source
@@ -306,11 +292,7 @@ impl controller_server::Controller for Driver {
                     node_not_ready_timeout_seconds: node_timeout,
                 })
             }
-            Some("automatic") => {
-                return Err(Status::invalid_argument(
-                    "automatic failover requires two replicas",
-                ));
-            }
+            Some("automatic") => None, // A per-PVC single copy has no failover target.
             Some(_) => {
                 return Err(Status::invalid_argument(
                     "failover must be manual or automatic",
@@ -326,6 +308,7 @@ impl controller_server::Controller for Driver {
                 writer_epoch: recovery.as_ref().map_or(1, |r| r.target_epoch),
                 delete_requested: false,
                 replica,
+                additional_replicas,
                 failover,
                 recovery,
                 retired_by: None,
@@ -348,6 +331,7 @@ impl controller_server::Controller for Driver {
             || (range.limit_bytes > 0 && v.spec.size_bytes > range.limit_bytes as u64)
             || v.spec.node_id != desired.spec.node_id
             || v.spec.replica != desired.spec.replica
+            || v.spec.additional_replicas != desired.spec.additional_replicas
             || v.spec.recovery.as_ref().map(|p| {
                 (
                     &p.source_volume,
@@ -390,11 +374,10 @@ impl controller_server::Controller for Driver {
         let Some(v) = self.volumes.get_opt(&id).await.map_err(internal)? else {
             return response(DeleteVolumeResponse {});
         };
-        if v.status.as_ref().is_some_and(|s| {
-            s.phase == "Deleted"
-                && (v.spec.replica.is_none()
-                    || s.replica.as_ref().is_some_and(|r| r.phase == "Deleted"))
-        }) {
+        if v.status
+            .as_ref()
+            .is_some_and(|s| s.phase == "Deleted" && v.all_followers_deleted())
+        {
             crate::cluster::release_protection(&self.volumes, &id)
                 .await
                 .map_err(internal)?;
@@ -533,16 +516,17 @@ impl controller_server::Controller for Driver {
 
 fn created_volume(v: &crate::cluster::LocalReplicaVolume) -> CreateVolumeResponse {
     let mut nodes = vec![v.spec.node_id.clone()];
-    if v.spec.failover.is_some()
-        && let Some(r) = &v.spec.replica
-    {
-        nodes.push(r.node_id.clone());
+    if v.spec.failover.is_some() {
+        nodes.extend(v.spec.followers().map(|p| p.node_id.clone()));
     }
     CreateVolumeResponse {
         volume: Some(Volume {
             volume_id: v.metadata.name.clone().unwrap_or_default(),
             capacity_bytes: v.spec.size_bytes as i64,
-            volume_context: std::collections::HashMap::new(),
+            volume_context: std::collections::HashMap::from([(
+                "replicas".into(),
+                v.spec.replica_count().to_string(),
+            )]),
             accessible_topology: nodes
                 .into_iter()
                 .map(|node| Topology {

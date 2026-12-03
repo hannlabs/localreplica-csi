@@ -89,22 +89,21 @@ impl Driver {
                 && policy.target_node == self.node
                 && policy.target_epoch == volume.spec.writer_epoch
                 && volume.spec.node_id == self.node
-                && !policy.fence_lease_resource_version.is_empty()
-                && volume
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.failover.as_ref())
-                    .is_some_and(|s| {
-                        s.source_epoch == policy.writer_epoch
-                            && s.handoff_id
-                                == format!("{}:{}", policy.source_uid, policy.writer_epoch)
-                            && s.to_node == self.node
-                            && s.from_node != self.node
-                            && matches!(
-                                s.phase.as_str(),
-                                "Freezing" | "Recovering" | "Rebuilding" | "Complete"
-                            )
-                    });
+                && !policy.fence_lease_resource_version.is_empty();
+            let initial_handoff_confirmed = volume
+                .status
+                .as_ref()
+                .and_then(|s| s.failover.as_ref())
+                .is_some_and(|s| {
+                    s.source_epoch == policy.writer_epoch
+                        && s.handoff_id == format!("{}:{}", policy.source_uid, policy.writer_epoch)
+                        && s.to_node == self.node
+                        && s.from_node != self.node
+                        && matches!(
+                            s.phase.as_str(),
+                            "Freezing" | "Recovering" | "Rebuilding" | "Complete"
+                        )
+                });
             let namespace =
                 std::env::var("LOCALREPLICA_NAMESPACE").unwrap_or_else(|_| NAMESPACE.into());
             let leases = Api::<k8s_openapi::api::coordination::v1::Lease>::namespaced(
@@ -118,8 +117,9 @@ impl Driver {
             let holder = lease
                 .as_ref()
                 .and_then(crate::kubernetes::lease_api::holder);
-            let allowed = holder
-                == Some(crate::kubernetes::lease_api::fenced(policy.writer_epoch).as_str())
+            let allowed = (initial_handoff_confirmed
+                && holder
+                    == Some(crate::kubernetes::lease_api::fenced(policy.writer_epoch).as_str()))
                 || holder
                     == Some(
                         crate::kubernetes::lease_api::identity(&self.node, policy.target_epoch)
@@ -151,21 +151,13 @@ impl Driver {
             .map_err(internal)?;
         let valid = source.metadata.uid.as_deref() == Some(&policy.source_uid)
             && source.spec.retired_by.as_deref() == Some(&id)
-            && source
-                .spec
-                .replica
-                .as_ref()
-                .is_some_and(|p| p.node_id == self.node)
-            && source
-                .status
-                .as_ref()
-                .and_then(|s| s.replica.as_ref())
-                .is_some_and(|s| {
-                    s.phase == "Frozen"
-                        && s.backend_volume_id == policy.backend_volume_id
-                        && s.writer_epoch == policy.writer_epoch
-                        && s.checkpoint_seq >= policy.minimum_checkpoint
-                });
+            && source.spec.followers().any(|p| p.node_id == self.node)
+            && source.follower_status(&self.node).is_some_and(|s| {
+                s.phase == "Frozen"
+                    && s.backend_volume_id == policy.backend_volume_id
+                    && s.writer_epoch == policy.writer_epoch
+                    && s.checkpoint_seq >= policy.minimum_checkpoint
+            });
         if !valid {
             return Err(Status::failed_precondition(
                 "source retirement and frozen recovery point are not confirmed",
@@ -302,22 +294,38 @@ impl Driver {
                                     eprintln!("revoke former follower {id}: {e}")
                                 });
                             }
-                            if volume
-                                .spec
-                                .replica
-                                .as_ref()
-                                .is_some_and(|p| p.node_id == self.node)
-                            {
+                            if volume.spec.followers().any(|p| p.node_id == self.node) {
                                 let result = tokio::task::block_in_place(|| {
                                     runtime
-                                        .receive_state(&id, &volume)
+                                        .receive_state_on(&id, &volume, &self.node)
                                         .map_err(|e| e.to_string())
                                 });
                                 match result {
                                     Ok(state) => {
-                                        if volume.status.as_ref().and_then(|s| s.replica.as_ref())
-                                            != Some(&state)
-                                            && let Err(e)=self.volumes.patch_status(&id,&PatchParams::default(),&Patch::Merge(serde_json::json!({"metadata":{"resourceVersion":volume.metadata.resource_version},"status":{"replica":state}}))).await {reconcile_metric.finish(false);eprintln!("replica {id} status: {e}");}
+                                        if volume.follower_status(&self.node) != Some(&state) {
+                                            let mut patch = serde_json::json!({"metadata":{"resourceVersion":volume.metadata.resource_version},"status":{"replica_statuses":{self.node.clone():state}}});
+                                            if volume
+                                                .spec
+                                                .replica
+                                                .as_ref()
+                                                .is_some_and(|p| p.node_id == self.node)
+                                            {
+                                                patch["status"]["replica"] =
+                                                    serde_json::to_value(&state).unwrap();
+                                            }
+                                            if let Err(e) = self
+                                                .volumes
+                                                .patch_status(
+                                                    &id,
+                                                    &PatchParams::default(),
+                                                    &Patch::Merge(patch),
+                                                )
+                                                .await
+                                            {
+                                                reconcile_metric.finish(false);
+                                                eprintln!("replica {id} status: {e}");
+                                            }
+                                        }
                                     }
                                     Err(e) => {
                                         reconcile_metric.finish(false);
@@ -382,7 +390,11 @@ impl Driver {
                                         })
                                         .await;
                                     if let Ok(Some(root)) = due {
-                                        runtime.spawn(&id, root, policy);
+                                        runtime.spawn_many(
+                                            &id,
+                                            root,
+                                            volume.spec.followers().cloned().collect(),
+                                        );
                                     } else if due.is_err() {
                                         reconcile_metric.finish(false);
                                     }
@@ -439,16 +451,15 @@ impl Driver {
                             reason,
                             observed_node: self.node.clone(),
                             replica: volume.status.as_ref().and_then(|s| s.replica.clone()),
+                            replica_statuses: volume
+                                .status
+                                .as_ref()
+                                .map(|s| s.replica_statuses.clone())
+                                .unwrap_or_default(),
                             failover: volume.status.as_ref().and_then(|s| s.failover.clone()),
                         };
                         if desired.phase == "Deleted"
-                            && volume.spec.replica.as_ref().is_none_or(|_| {
-                                volume
-                                    .status
-                                    .as_ref()
-                                    .and_then(|s| s.replica.as_ref())
-                                    .is_some_and(|s| s.phase == "Deleted")
-                            })
+                            && volume.all_followers_deleted()
                             && volume.metadata.deletion_timestamp.is_some()
                         {
                             if let Err(e) =

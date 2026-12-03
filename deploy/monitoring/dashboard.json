@@ -498,6 +498,79 @@
           "placement": "bottom"
         }
       }
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Requested copies and synced followers",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "localreplica_volume_replica_count_desired",
+          "legendFormat": "{{volume}} copies requested",
+          "refId": "A"
+        },
+        {
+          "expr": "localreplica_volume_replica_count_synced",
+          "legendFormat": "{{volume}} synced followers",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Follower checkpoint age",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "time() - localreplica_follower_checkpoint_timestamp_seconds > 0",
+          "legendFormat": "{{volume}} \u2192 {{replica_node}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
     }
   ]
 }

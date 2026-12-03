@@ -113,6 +113,7 @@ spec:
         imagePullPolicy: IfNotPresent
         args: [controller, /csi/csi.sock]
         env:
+        - {name: LOCALREPLICA_DEFAULT_REPLICAS, value: "2"}
         - name: LOCALREPLICA_NAMESPACE
           valueFrom:
             fieldRef: {fieldPath: metadata.namespace}
@@ -123,7 +124,7 @@ spec:
         - {name: socket, mountPath: /csi}
       - name: provisioner
         image: registry.k8s.io/sig-storage/csi-provisioner:v5.2.0
-        args: [--csi-address=/csi/csi.sock, --leader-election=true, --timeout=120s, --v=2]
+        args: [--csi-address=/csi/csi.sock, --leader-election=true, --extra-create-metadata, --timeout=120s, --v=2]
         volumeMounts:
         - {name: socket, mountPath: /csi}
       volumes:

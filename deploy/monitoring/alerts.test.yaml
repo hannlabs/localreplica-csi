@@ -372,3 +372,29 @@ tests:
       exp_annotations:
         summary: LocalReplica workload recovered without a replacement replica
         description: The promoted writer is serving but redundancy has not recovered. Return or replace the abandoned node under the recovery procedure and verify the new epoch is synced.
+- name: multi replica shortage is reported until every follower is synced
+  interval: 1m
+  input_series:
+  - series: localreplica_volume_replica_count_desired{volume="multi",node="a"}
+    values: 3x10
+  - series: localreplica_volume_replica_count_synced{volume="multi",node="a"}
+    values: 1x6 2x4
+  - series: localreplica_volume_delete_requested{volume="multi",node="a"}
+    values: 0x10
+  - series: localreplica_volume_retired{volume="multi",node="a"}
+    values: 0x10
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: LocalReplicaRedundancyDegraded
+    exp_alerts:
+    - exp_labels:
+        volume: multi
+        node: a
+        severity: warning
+        component: localreplica-csi
+      exp_annotations:
+        summary: LocalReplica has fewer synced followers than requested
+        description: Inspect per-follower state and checkpoint age. Healthy followers continue replicating while unavailable followers catch up independently.
+  - eval_time: 8m
+    alertname: LocalReplicaRedundancyDegraded
+    exp_alerts: []

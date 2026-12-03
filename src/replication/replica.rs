@@ -196,7 +196,12 @@ pub fn push(
     let config = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_client_auth_cert(cert, key)?;
-    let tcp = TcpStream::connect(address)?;
+    use std::net::ToSocketAddrs;
+    let address = address
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| error("replica address missing"))?;
+    let tcp = TcpStream::connect_timeout(&address, std::time::Duration::from_secs(5))?;
     transport::timeout(&tcp)?;
     let connection = ClientConnection::new(
         Arc::new(config),
@@ -221,6 +226,22 @@ pub fn replicate(
     policy: &crate::cluster::ReplicaPolicy,
     tls: &TlsFiles,
 ) -> Result<State> {
+    replicate_many(root, id, std::slice::from_ref(policy), tls)
+}
+
+/// Send one immutable checkpoint to all assigned followers. A failed follower
+/// never prevents healthy peers from receiving. Release the pin after every
+/// worker has exited and at least one durable exact acknowledgement arrived.
+/// An offline follower can receive the next complete manifest after reconnect.
+pub fn replicate_many(
+    root: &Path,
+    id: &str,
+    policies: &[crate::cluster::ReplicaPolicy],
+    tls: &TlsFiles,
+) -> Result<State> {
+    if policies.is_empty() {
+        return Err(error("no replication targets"));
+    }
     let online = root.join("control.sock").exists();
     let owner = if online {
         crate::control::rolling_begin(root)?;
@@ -232,7 +253,42 @@ pub fn replicate(
             .block_on(volume.rolling_begin(8))?;
         Some(volume)
     };
-    let ack = push(root, id, &policy.address, &policy.server_name, tls)?;
+    let pending = std::sync::Mutex::new(policies.iter().collect::<Vec<_>>());
+    let results = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..policies.len().min(4) {
+            let pending = &pending;
+            let results = &results;
+            scope.spawn(move || {
+                loop {
+                    let Some(policy) = pending.lock().unwrap().pop() else {
+                        break;
+                    };
+                    let result = push(root, id, &policy.address, &policy.server_name, tls)
+                        .map_err(|e| e.to_string());
+                    results
+                        .lock()
+                        .unwrap()
+                        .push((policy.node_id.clone(), result));
+                }
+            });
+        }
+    });
+    let mut ack = None;
+    for (node, result) in results.into_inner().unwrap() {
+        match result {
+            Ok(state) => {
+                if let Some(previous) = ack.as_ref()
+                    && serde_json::to_vec(previous)? != serde_json::to_vec(&state)?
+                {
+                    return Err(error("followers acknowledged different checkpoints"));
+                }
+                ack = Some(state);
+            }
+            Err(e) => eprintln!("replication target {node}: {e}"),
+        }
+    }
+    let ack = ack.ok_or_else(|| error("no follower acknowledged the checkpoint"))?;
     if let Some(owner) = owner {
         owner.rolling_ack(&ack)?;
     } else {

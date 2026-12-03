@@ -10,7 +10,7 @@ pub fn volumes(text: &mut Text, volumes: &[crate::cluster::LocalReplicaVolume]) 
     let mut nodes = std::collections::BTreeSet::new();
     for volume in volumes {
         nodes.insert(volume.spec.node_id.as_str());
-        if let Some(policy) = &volume.spec.replica {
+        for policy in volume.spec.followers() {
             nodes.insert(policy.node_id.as_str());
         }
         let Some(id) = volume.metadata.name.as_deref() else {
@@ -62,7 +62,71 @@ pub fn volumes(text: &mut Text, volumes: &[crate::cluster::LocalReplicaVolume]) 
                 volume.spec.replica.is_some() && !deleting && volume.spec.retired_by.is_none(),
             ),
         );
-        let replica = volume.status.as_ref().and_then(|s| s.replica.as_ref());
+        let ready_followers = volume
+            .spec
+            .followers()
+            .filter(|p| {
+                volume.follower_status(&p.node_id).is_some_and(|s| {
+                    s.phase == "Synced"
+                        && s.writer_epoch == volume.spec.writer_epoch
+                        && s.checkpoint_seq > 0
+                })
+            })
+            .count();
+        text.sample(
+            "localreplica_volume_replica_count_desired",
+            &labels,
+            volume.spec.replica_count() as u64,
+        );
+        text.sample(
+            "localreplica_volume_replica_count_synced",
+            &labels,
+            ready_followers as u64,
+        );
+        for peer in volume.spec.followers() {
+            let status = volume.follower_status(&peer.node_id);
+            let labels = [
+                ("volume", id),
+                ("node", volume.spec.node_id.as_str()),
+                ("replica_node", peer.node_id.as_str()),
+            ];
+            text.sample(
+                "localreplica_follower_checkpoint_timestamp_seconds",
+                &labels,
+                status.map_or(0, |s| s.checkpoint_created_at),
+            );
+            text.sample(
+                "localreplica_follower_checkpoint_sequence",
+                &labels,
+                status.map_or(0, |s| s.checkpoint_seq),
+            );
+            text.sample(
+                "localreplica_follower_writer_epoch",
+                &labels,
+                status.map_or(0, |s| s.writer_epoch),
+            );
+            text.sample(
+                "localreplica_follower_state",
+                &[
+                    ("volume", id),
+                    ("node", volume.spec.node_id.as_str()),
+                    ("replica_node", peer.node_id.as_str()),
+                    ("phase", status.map_or("Unknown", |s| s.phase.as_str())),
+                ],
+                1,
+            );
+        }
+        // Aggregate freshness conservatively: an absent follower contributes 0.
+        let replica = volume
+            .spec
+            .followers()
+            .min_by_key(|p| {
+                volume
+                    .follower_status(&p.node_id)
+                    .map_or(0, |s| s.checkpoint_created_at)
+            })
+            .and_then(|p| volume.follower_status(&p.node_id));
+
         text.sample(
             "localreplica_volume_writer_epoch",
             &labels,
@@ -281,6 +345,7 @@ mod tests {
         let mut volume=crate::cluster::LocalReplicaVolume::new("vol-test",serde_json::from_value(serde_json::json!({"request_name":"test","size_bytes":8388608,"node_id":"node-a","replica":{"node_id":"node-b","address":"node-b:7443","server_name":"node-b","primary_certificate_sha256":"test","interval_seconds":30}})).unwrap());
         volume.status = Some(crate::cluster::VolumeStatus {
             replica: Some(crate::cluster::ReplicaStatus {
+                node_id: "node-b".into(),
                 checkpoint_created_at: 123,
                 observed_at: 99999,
                 ..Default::default()
@@ -332,5 +397,28 @@ mod tests {
         let _guard = driver.agent.as_ref().unwrap().lock().unwrap();
         assert!(node_snapshot(&driver).is_err());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod multi_replica_tests {
+    use super::*;
+    #[test]
+    fn every_follower_has_metrics_and_missing_follower_cannot_look_fully_redundant() {
+        let volume:crate::cluster::LocalReplicaVolume=serde_json::from_value(serde_json::json!({"apiVersion":"storage.localreplica.hann.in/v1alpha1","kind":"LocalReplicaVolume","metadata":{"name":"multi"},"spec":{"request_name":"claim","size_bytes":8388608,"node_id":"a","replica":{"node_id":"b","address":"b:7443","server_name":"b","primary_certificate_sha256":"f","interval_seconds":30},"additional_replicas":[{"node_id":"c","address":"c:7443","server_name":"c","primary_certificate_sha256":"f","interval_seconds":30}]},"status":{"phase":"Staged","reason":"","observed_node":"a","replica_statuses":{"b":{"node_id":"b","phase":"Synced","checkpoint_seq":8,"checkpoint_created_at":123,"writer_epoch":1,"backend_volume_id":"backend","observed_at":0,"reason":""}}}})).unwrap();
+        let mut text = Text::default();
+        volumes(&mut text, &[volume]);
+        let text = text.render();
+        assert!(text.contains(
+            "localreplica_volume_replica_count_desired{volume=\"multi\",node=\"a\"} 3\n"
+        ));
+        assert!(
+            text.contains(
+                "localreplica_volume_replica_count_synced{volume=\"multi\",node=\"a\"} 1\n"
+            )
+        );
+        assert!(text.contains("localreplica_volume_replica_checkpoint_timestamp_seconds{volume=\"multi\",node=\"a\"} 0\n"));
+        assert!(text.contains("replica_node=\"c\",phase=\"Unknown\""));
+        assert!(text.contains("localreplica_node_metrics_expected{node=\"c\"} 1\n"));
     }
 }

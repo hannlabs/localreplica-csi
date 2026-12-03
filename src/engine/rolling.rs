@@ -1,4 +1,4 @@
-//! Single-follower rolling lifecycle. One persistent in-flight checkpoint per volume.
+//! Rolling checkpoint lifecycle. One persistent in-flight checkpoint per volume.
 use crate::{Result, State, Volume, error};
 use std::{
     fs::{self, File},

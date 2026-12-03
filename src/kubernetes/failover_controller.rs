@@ -98,6 +98,57 @@ pub fn pod_allows_node(pod: &Pod, node: &Node) -> bool {
     }
     true
 }
+/// Pick the newest usable complete follower. Once a handoff has been prepared,
+/// keep its selected target stable across freeze/status races and restarts.
+pub fn select_follower<'a>(
+    v: &'a LocalReplicaVolume,
+    nodes: &[Node],
+    pv: &PersistentVolume,
+    now: u64,
+) -> Option<&'a ReplicaPolicy> {
+    if let Some(f) = v
+        .status
+        .as_ref()
+        .and_then(|s| s.failover.as_ref())
+        .filter(|f| f.source_epoch == v.spec.writer_epoch && !f.handoff_id.is_empty())
+    {
+        return v.spec.followers().find(|p| p.node_id == f.to_node);
+    }
+    let max_age = v
+        .spec
+        .failover
+        .as_ref()
+        .map_or(u64::MAX, |p| p.max_checkpoint_age_seconds as u64);
+    let mut candidates = v
+        .spec
+        .followers()
+        .filter(|p| {
+            nodes
+                .iter()
+                .find(|n| n.metadata.name.as_deref() == Some(p.node_id.as_str()))
+                .is_some_and(|n| ready(n) && topology::admits(pv, n))
+                && v.follower_status(&p.node_id).is_some_and(|s| {
+                    matches!(s.phase.as_str(), "Synced" | "Frozen")
+                        && s.writer_epoch == v.spec.writer_epoch
+                        && s.checkpoint_seq > 0
+                        && s.checkpoint_created_at > 0
+                        && now >= s.checkpoint_created_at
+                        && now - s.checkpoint_created_at <= max_age
+                })
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| {
+        let sa = v.follower_status(&a.node_id).unwrap();
+        let sb = v.follower_status(&b.node_id).unwrap();
+        sb.checkpoint_seq
+            .cmp(&sa.checkpoint_seq)
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+    candidates
+        .first()
+        .copied()
+        .or_else(|| v.spec.followers().next())
+}
 impl Driver {
     async fn failover_status(
         &self,
@@ -245,8 +296,19 @@ impl Driver {
         v: &LocalReplicaVolume,
         pv: &PersistentVolume,
     ) -> Result<(), String> {
-        let replica = v.status.as_ref().and_then(|s| s.replica.as_ref());
-        let annotations = serde_json::json!({"localreplica.hann.in/primary-node":v.spec.node_id,"localreplica.hann.in/replica-node":v.spec.replica.as_ref().map(|r|r.node_id.as_str()).unwrap_or(""),"localreplica.hann.in/replica-phase":replica.map_or("Waiting",|r|r.phase.as_str()),"localreplica.hann.in/checkpoint-sequence":replica.map_or(0,|r|r.checkpoint_seq).to_string(),"localreplica.hann.in/writer-epoch":v.spec.writer_epoch.to_string(),"localreplica.hann.in/failover-phase":v.status.as_ref().and_then(|s|s.failover.as_ref()).map_or("Idle",|f|f.phase.as_str())});
+        let replica = v
+            .spec
+            .replica
+            .as_ref()
+            .and_then(|p| v.follower_status(&p.node_id));
+        let details=serde_json::to_string(&v.spec.followers().map(|p|serde_json::json!({"node":p.node_id,"status":v.follower_status(&p.node_id)})).collect::<Vec<_>>()).map_err(|e|e.to_string())?;
+        let names = v
+            .spec
+            .followers()
+            .map(|p| p.node_id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let annotations = serde_json::json!({"localreplica.hann.in/primary-node":v.spec.node_id,"localreplica.hann.in/replica-node":v.spec.replica.as_ref().map_or("",|p|p.node_id.as_str()),"localreplica.hann.in/replica-nodes":names,"localreplica.hann.in/replica-statuses":details,"localreplica.hann.in/replica-count":v.spec.replica_count().to_string(),"localreplica.hann.in/replica-phase":replica.map_or("Waiting",|r|r.phase.as_str()),"localreplica.hann.in/checkpoint-sequence":replica.map_or(0,|r|r.checkpoint_seq).to_string(),"localreplica.hann.in/writer-epoch":v.spec.writer_epoch.to_string(),"localreplica.hann.in/failover-phase":v.status.as_ref().and_then(|s|s.failover.as_ref()).map_or("Idle",|f|f.phase.as_str())});
         let api = Api::<PersistentVolume>::all(self.client.clone());
         // Re-read/CAS so an old controller cannot overwrite newer location data.
         let current = api
@@ -327,22 +389,30 @@ impl Driver {
             .filter(|r| r.source_volume == id && r.target_epoch == v.spec.writer_epoch)
             && f.source_epoch == r.writer_epoch
             && f.phase != "Complete"
+            && !nodes
+                .iter()
+                .find(|n| n.metadata.name.as_deref() == Some(v.spec.node_id.as_str()))
+                .is_some_and(|n| {
+                    node_not_ready_since(n).is_some_and(|since| {
+                        since > 0
+                            && now >= since
+                            && now - since >= policy.node_not_ready_timeout_seconds as u64
+                    })
+                })
         {
             self.evict_fenced_pods(v, pv, nodes).await?;
             let staged = v
                 .status
                 .as_ref()
                 .is_some_and(|s| s.observed_node == v.spec.node_id && s.phase == "Staged");
-            let synced = v
-                .status
-                .as_ref()
-                .and_then(|s| s.replica.as_ref())
-                .is_some_and(|s| {
+            let synced = v.spec.followers().all(|p| {
+                v.follower_status(&p.node_id).is_some_and(|s| {
                     s.phase == "Synced"
                         && s.writer_epoch == v.spec.writer_epoch
                         && s.checkpoint_seq > 0
-                        && s.node_id == v.spec.replica.as_ref().map_or("", |r| r.node_id.as_str())
-                });
+                        && s.backend_volume_id == r.backend_volume_id
+                })
+            });
             f.phase = if staged && synced {
                 "Complete"
             } else if staged {
@@ -365,8 +435,11 @@ impl Driver {
             .iter()
             .find(|n| n.metadata.name.as_deref() == Some(&v.spec.node_id))
             .ok_or("primary node missing")?;
-        let target = nodes.iter().find(|n| {
-            n.metadata.name.as_deref() == v.spec.replica.as_ref().map(|r| r.node_id.as_str())
+        let selected = select_follower(v, nodes, pv, now);
+        let target = selected.and_then(|p| {
+            nodes
+                .iter()
+                .find(|n| n.metadata.name.as_deref() == Some(p.node_id.as_str()))
         });
         if f.source_epoch != v.spec.writer_epoch {
             f = FailoverStatus {
@@ -416,12 +489,12 @@ impl Driver {
             f.node_not_ready_since = not_ready_since.unwrap_or_default();
         }
 
-        let replica = v.status.as_ref().and_then(|s| s.replica.as_ref());
+        let replica = selected.and_then(|p| v.follower_status(&p.node_id));
         let decision = failover::decide(Observation {
             policy: Some(policy),
             current_node: &v.spec.node_id,
             current_epoch: v.spec.writer_epoch,
-            replica_node: v.spec.replica.as_ref().map(|r| r.node_id.as_str()),
+            replica_node: selected.map(|r| r.node_id.as_str()),
             replica,
             replica_node_ready: target.is_some_and(ready),
             pv_allows_replica: target.is_some_and(|n| topology::admits(pv, n)),
@@ -452,6 +525,7 @@ impl Driver {
                     || primary.metadata.uid.as_deref() != Some(&f.abandoned_node_uid)
                 {
                     f.phase = "Abandoning".into();
+                    f.to_node = selected.ok_or("target missing")?.node_id.clone();
                     f.handoff_id = expected_handoff;
                     f.abandoned_node_uid =
                         primary.metadata.uid.clone().ok_or("node UID missing")?;
@@ -533,9 +607,19 @@ impl Driver {
                         address: std::net::SocketAddr::new(ip, 7443).to_string(),
                         server_name: v.spec.node_id.clone(),
                         primary_certificate_sha256: fingerprint,
-                        interval_seconds: v.spec.replica.as_ref().unwrap().interval_seconds,
+                        interval_seconds: selected.ok_or("target missing")?.interval_seconds,
                     };
-                    self.volumes.patch(id,&PatchParams::default(),&Patch::Merge(serde_json::json!({"metadata":{"resourceVersion":v.metadata.resource_version},"spec":{"node_id":target,"writer_epoch":next_epoch,"recovery":recovery,"replica":replica}}))).await.map_err(|e|e.to_string())?;
+                    let mut additional = v
+                        .spec
+                        .followers()
+                        .filter(|p| p.node_id != target)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for peer in &mut additional {
+                        peer.primary_certificate_sha256 =
+                            replica.primary_certificate_sha256.clone();
+                    }
+                    self.volumes.patch(id,&PatchParams::default(),&Patch::Merge(serde_json::json!({"metadata":{"resourceVersion":v.metadata.resource_version},"spec":{"node_id":target,"writer_epoch":next_epoch,"recovery":recovery,"replica":replica,"additional_replicas":additional}}))).await.map_err(|e|e.to_string())?;
                     return Ok(()); // next reconcile resumes from committed assignment
                 }
             }

@@ -10,7 +10,7 @@
 节点服务使用 privileged、/dev 和 kubelet 的双向挂载传播；节点数据目录默认 /var/lib/localreplica。
 节点名和 InternalIP 必须稳定且互相可达；双副本要求 TCP 7443 可达。
 部署清单通过 Downward API 的 `LOCALREPLICA_NAMESPACE` 指定卷声明所在 namespace；未配置时默认 `localreplica-system`。
-controller 仅一个副本，当前不广告横向扩容或自动分区接管。
+默认部署单个 controller；provisioner 使用 leader election。可显式启用节点超时自动接管，见[接管指南](failover_zh.md)。
 
 ## 构建与渲染
 
@@ -18,9 +18,9 @@ controller 仅一个副本，当前不广告横向扩容或自动分区接管。
 cargo patch-crate
 cargo build --release --locked
 docker build -f deploy/Dockerfile -t YOUR_REGISTRY/localreplica-csi:VERSION .
-# 渲染不连接集群。二进制需与镜像版本一致。
+# 渲染不连接集群。二进制需与镜像版本一致；下面显式演示无 TLS 的单份测试安装。
 python3 deploy/render.py --binary target/release/localreplica-csi \
-  --image YOUR_REGISTRY/localreplica-csi:VERSION > install.json
+  --image YOUR_REGISTRY/localreplica-csi:VERSION --replicas 1 > install.json
 ```
 
 在预期测试集群显式指定 kubeconfig/context 后 apply install.json。
@@ -58,7 +58,7 @@ kubectl --context YOUR_CONTEXT wait --for=condition=Ready pod/localreplica-examp
 kubectl --context YOUR_CONTEXT exec localreplica-example -- cat /data/value
 ```
 
-[PVC 示例](../../deploy/examples/pvc.yaml)请求 1 GiB，使用 `localreplica-csi` StorageClass；[Pod 示例](../../deploy/examples/pod.yaml)首次写入一个文件，后续启动保留其内容。WaitForFirstConsumer 下 PVC 在消费者出现前保持 Pending 是正常行为。双副本由渲染时 `--replicas 2` 的 StorageClass 配置决定，并非 PVC 请求容量自动带来的能力。
+[PVC 示例](../../deploy/examples/pvc.yaml)请求 1 GiB，使用 `localreplica-csi` StorageClass；[Pod 示例](../../deploy/examples/pod.yaml)首次写入一个文件，后续启动保留其内容。WaitForFirstConsumer 下 PVC 在消费者出现前保持 Pending 是正常行为。默认副本总份数为 2，渲染时 `--replicas` 设置全局默认，每 PVC 可覆盖；它与请求容量无关。
 
 ## 状态与维护
 
@@ -109,3 +109,5 @@ parameters:
 
 已通过单节点 14 项和双节点 Kubernetes 12 项验收；具体构建、报告及限制统一记录在[能力与限制](../status_zh.md)。
 尚不包含完整物理存储断电矩阵、在线扩容、应用一致性、72 小时长稳或自动基础设施 fencing。
+
+全局默认现为 2 份（包含主卷），支持每个 PVC annotation 覆盖与多个从节点；provisioner 需启用 `--extra-create-metadata`。详见[副本数配置](replicas_zh.md)。

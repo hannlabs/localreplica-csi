@@ -5,8 +5,8 @@
 
 ## 配置与职责
 
-StorageClass 参数 `replicas` 支持 1 或 2，兼容默认值为 1。
-`replicas: "2"` 要求 controller 和 node agent 配置 `LOCALREPLICA_TLS_DIR`。
+副本总份数支持 1..64，全局默认 2，PVC annotation 优先于 StorageClass 参数与全局默认，见[副本配置](../guides/replicas_zh.md)。
+`replicas >= 2` 要求 controller 和 node agent 配置 `LOCALREPLICA_TLS_DIR`。
 该目录包含 `ca.pem` 以及每个已授权节点的 `<node>.pem`、`<node>.key`；控制器选择不同节点并验证配置存在。
 节点监听 `LOCALREPLICA_REPLICA_LISTEN`，默认 `0.0.0.0:7443`；当前控制器生成的目标端口固定 7443。
 `replicaIntervalSeconds` 为目标复制周期，范围 1..3600 秒，默认 30，不是实际 RPO 保证。
@@ -19,18 +19,16 @@ deploy/render.py 提供 Secret 与部署集成；证书由操作者签发，测�
 
 ## 执行与恢复
 
-- 每卷只有一个在途复制任务，节点最多同时执行两个发送任务；接收端共享监听器，按连接串行接收。
+- 每卷只有一个在途复制任务，节点最多同时执行两个卷发送任务，每卷最多 4 个并发目标；接收端共享监听器，按连接串行接收。
 - 任务 Running 状态先写入 SQLite，再固定恢复点和发送。原持久化 pin 是重启时的复制意图。
 - 已挂载卷通过 exporter 控制接口封存；干净 Detached 卷可以离线封存；未格式化、故障和未知会话卷不开始复制。
 - 网络发送在独立工作线程中执行，不持有 Agent 的全局卷管理锁。
-- 收到完整持久化确认后才释放源端 pin，更新 SQLite 的确认水位与下一次调度时间。
+- 所有本轮线程退出且至少一个目标收到完整持久化确认后才释放源端 pin，更新 SQLite 的确认水位与下一次调度时间。
 - 失败保留 pin 和接收进度，任务变为 Retrying；进程重启后可以重新执行仍为 Running 的任务。
-- 副本提交状态独立写入 CRD status.replica，避免主端状态更新覆盖副本进度。
+- 每个从节点独立更新 CRD status.replica_statuses[node]，第一个从节点也维护 status.replica，避免主端状态更新覆盖副本进度。
 - 删除时先等待发送任务结束和主端卸载清理，再撤销接收权限并等本卷接收退出，最后删除副本。
-  两端确认删除完成后才解除 LocalReplica finalizer；其他控制器的 finalizer 必须保留。
+  主卷与所有从节点确认删除完成后才解除 LocalReplica finalizer；其他控制器的 finalizer 必须保留。
 
 ## 尚未证明或未完成
 
-证书轮换、错误与恢复点年龄指标、
-持久磁盘配额与限速、端点地址变更、多卷长稳，以及自动基础设施 fencing。受控副本提升已验证，依赖操作者明确确认旧主隔离。
-当前不会自动接管副本，也不宣称异步复制已经是完整的 Kubernetes HA 存储产品。
+证书轮换、持久磁盘配额与限速、端点地址变更、多卷长稳及在线增减成员。已提供每副本状态、恢复点年龄指标与节点超时自动接管，但不宣称异步复制具备物理隔离或零数据丢失保证。
