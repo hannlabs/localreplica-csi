@@ -152,7 +152,7 @@ try:
  command('for i in $(seq 1 180); do [ "$(k3s kubectl -n localreplica-system get localreplicavolumes -o name | wc -l)" -eq 0 ] && [ "$(k3s kubectl get pv -o name | wc -l)" -eq 0 ] && exit 0; sleep 2; done; exit 1',400)
  command("k3s kubectl -n localreplica-system exec daemonset/localreplica-node -c node -- /bin/sh -ec 'test -z \"$(ls -A /var/lib/localreplica/volumes)\"; for p in /sys/block/nbd*/pid; do [ ! -f \"$p\" ] || exit 1; done'")
  passed('safe unpublish/unstage, physical deletion and Kubernetes PV/CRD cleanup')
- apply({'apiVersion':'storage.k8s.io/v1','kind':'StorageClass','metadata':{'name':'localreplica-retain'},'provisioner':'localreplica.csi.hann.in','reclaimPolicy':'Retain','volumeBindingMode':'WaitForFirstConsumer'})
+ apply({'apiVersion':'storage.k8s.io/v1','kind':'StorageClass','metadata':{'name':'localreplica-retain'},'provisioner':'localreplica.csi.hann.in','reclaimPolicy':'Retain','volumeBindingMode':'WaitForFirstConsumer','parameters':{'replicas':'1'}})
  apply({'apiVersion':'v1','kind':'PersistentVolumeClaim','metadata':{'name':'retain'},'spec':{'accessModes':['ReadWriteOnce'],'storageClassName':'localreplica-retain','resources':{'requests':{'storage':a.pvc_size}}}})
  apply(pod('retain-writer','echo retained-value >/data/retained; sync; sleep 3600',claim='retain'))
  command('k3s kubectl wait --for=condition=Ready pod/retain-writer --timeout=600s',700)
