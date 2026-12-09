@@ -18,6 +18,12 @@ pub fn fenced(epoch: u64) -> String {
     format!("fenced:{epoch}")
 }
 
+pub const FENCED_ERR: &str = "writer Lease is held or fenced by another epoch";
+
+pub fn is_fenced_error(message: &str) -> bool {
+    message.contains(FENCED_ERR)
+}
+
 pub async fn renew(
     api: &Api<Lease>,
     volume: &str,
@@ -27,63 +33,128 @@ pub async fn renew(
     previous_fenced_epoch: Option<u64>,
     owner_uid: Option<&str>,
 ) -> Result<Lease, String> {
+    renew_with_deadline(
+        api,
+        volume,
+        node,
+        epoch,
+        seconds,
+        previous_fenced_epoch,
+        owner_uid,
+    )
+    .await
+    .map(|(lease, _)| lease)
+}
+
+/// Renew the writer Lease with bounded per-request timeouts, a single read per
+/// attempt, and CAS-safe retry on 409 Conflict. Returns the updated Lease and
+/// the local CLOCK_BOOTTIME deadline captured right before the write request.
+pub async fn renew_with_deadline(
+    api: &Api<Lease>,
+    volume: &str,
+    node: &str,
+    epoch: u64,
+    seconds: u32,
+    previous_fenced_epoch: Option<u64>,
+    owner_uid: Option<&str>,
+) -> Result<(Lease, u64), String> {
     let name = name(volume);
     let holder = identity(node, epoch);
-    let now = MicroTime(k8s_openapi::chrono::Utc::now());
-    if api
-        .get_opt(&name)
-        .await
-        .map_err(|e| e.to_string())?
-        .is_none()
-    {
-        let lease = Lease {
-            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
-                name: Some(name.clone()),
-                owner_references: owner_uid.map(|uid| {
-                    vec![
-                        k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
-                            api_version: "storage.localreplica.hann.in/v1alpha1".into(),
-                            kind: "LocalReplicaVolume".into(),
-                            name: volume.into(),
-                            uid: uid.into(),
-                            controller: Some(true),
-                            block_owner_deletion: Some(false),
-                        },
-                    ]
-                }),
-                ..Default::default()
-            },
-            spec: Some(LeaseSpec {
-                holder_identity: Some(holder.clone()),
-                lease_duration_seconds: Some(seconds as i32),
-                lease_transitions: Some(0),
-                acquire_time: Some(now.clone()),
-                renew_time: Some(now.clone()),
-                ..Default::default()
-            }),
+    let ttl_ns = (seconds as u64).saturating_mul(1_000_000_000);
+    let call_timeout = std::time::Duration::from_secs(((seconds as u64) / 4).clamp(2, 5));
+    const MAX_ATTEMPTS: usize = 4;
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let current = match tokio::time::timeout(call_timeout, api.get_opt(&name)).await {
+            Ok(Ok(lease)) => lease,
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => {
+                if attempt + 1 < MAX_ATTEMPTS {
+                    continue;
+                }
+                return Err("writer Lease lookup timed out".into());
+            }
         };
-        match api.create(&PostParams::default(), &lease).await {
-            Ok(created) => return Ok(created),
-            Err(kube::Error::Api(e)) if e.code == 409 => {}
-            Err(e) => return Err(e.to_string()),
+        let Some(current) = current else {
+            let deadline = crate::kubernetes::writer_lease::boottime_ns().saturating_add(ttl_ns);
+            let now = MicroTime(k8s_openapi::chrono::Utc::now());
+            let lease = Lease {
+                metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                    name: Some(name.clone()),
+                    owner_references: owner_uid.map(|uid| {
+                        vec![
+                            k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
+                                api_version: "storage.localreplica.hann.in/v1alpha1".into(),
+                                kind: "LocalReplicaVolume".into(),
+                                name: volume.into(),
+                                uid: uid.into(),
+                                controller: Some(true),
+                                block_owner_deletion: Some(false),
+                            },
+                        ]
+                    }),
+                    ..Default::default()
+                },
+                spec: Some(LeaseSpec {
+                    holder_identity: Some(holder.clone()),
+                    lease_duration_seconds: Some(seconds as i32),
+                    lease_transitions: Some(0),
+                    acquire_time: Some(now.clone()),
+                    renew_time: Some(now),
+                    ..Default::default()
+                }),
+            };
+            match tokio::time::timeout(call_timeout, api.create(&PostParams::default(), &lease))
+                .await
+            {
+                Ok(Ok(created)) => return Ok((created, deadline)),
+                Ok(Err(kube::Error::Api(e))) if e.code == 409 => continue,
+                Ok(Err(e)) => return Err(e.to_string()),
+                Err(_) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        continue;
+                    }
+                    return Err("writer Lease create timed out".into());
+                }
+            }
+        };
+        let current_holder = holder_of(&current);
+        let handoff = previous_fenced_epoch.is_some_and(|old| {
+            old.checked_add(1) == Some(epoch) && current_holder == Some(fenced(old).as_str())
+        });
+        if current_holder != Some(&holder) && !handoff {
+            return Err(FENCED_ERR.into());
+        }
+        let deadline = crate::kubernetes::writer_lease::boottime_ns().saturating_add(ttl_ns);
+        let now = MicroTime(k8s_openapi::chrono::Utc::now());
+        let spec = LeaseSpec {
+            holder_identity: Some(holder.clone()),
+            lease_duration_seconds: Some(seconds as i32),
+            renew_time: Some(now),
+            ..current.spec.clone().unwrap_or_default()
+        };
+        let patch = serde_json::json!({
+            "metadata": { "resourceVersion": current.metadata.resource_version },
+            "spec": spec,
+        });
+        match tokio::time::timeout(
+            call_timeout,
+            api.patch(&name, &PatchParams::default(), &Patch::Merge(patch)),
+        )
+        .await
+        {
+            Ok(Ok(updated)) => return Ok((updated, deadline)),
+            Ok(Err(kube::Error::Api(e))) if e.code == 409 => continue,
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => {
+                if attempt + 1 < MAX_ATTEMPTS {
+                    continue;
+                }
+                return Err("writer Lease patch timed out".into());
+            }
         }
     }
-    let current = api.get(&name).await.map_err(|e| e.to_string())?;
-    let current_holder = holder_of(&current);
-    let handoff = previous_fenced_epoch.is_some_and(|old| {
-        old.checked_add(1) == Some(epoch) && current_holder == Some(fenced(old).as_str())
-    });
-    if current_holder != Some(&holder) && !handoff {
-        return Err("writer Lease is held or fenced by another epoch".into());
-    }
-    let spec = LeaseSpec {
-        holder_identity: Some(holder),
-        lease_duration_seconds: Some(seconds as i32),
-        renew_time: Some(now),
-        ..current.spec.clone().unwrap_or_default()
-    };
-    api.patch(&name, &PatchParams::default(), &Patch::Merge(serde_json::json!({"metadata":{"resourceVersion":current.metadata.resource_version},"spec":spec})))
-        .await.map_err(|e| e.to_string())
+    Err("writer Lease renewal conflicted repeatedly".into())
 }
 
 /// CAS the lease away from the old holder. A racing renewal either wins first

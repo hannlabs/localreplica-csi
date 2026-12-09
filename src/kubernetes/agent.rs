@@ -25,7 +25,7 @@ pub struct Agent {
     pub kubelet: PathBuf,
     pub store: Store,
     workers: HashMap<String, Worker>,
-    writer_leases: HashMap<String, std::sync::Arc<crate::kubernetes::writer_lease::WriterLease>>,
+    writer_leases: crate::kubernetes::writer_lease::WriterLeaseRegistry,
     _lock: File,
 }
 fn command(program: &str, args: &[&str]) -> Result<()> {
@@ -96,7 +96,7 @@ impl Agent {
             kubelet: kubelet.into(),
             store,
             workers: HashMap::new(),
-            writer_leases: HashMap::new(),
+            writer_leases: crate::kubernetes::writer_lease::WriterLeaseRegistry::default(),
             _lock: lock,
         })
     }
@@ -201,12 +201,16 @@ impl Agent {
         let d = device.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let signal = stop.clone();
-        let lease = self.writer_leases.get(&v.id).cloned();
+        let lease = self.writer_leases.get(&v.id);
+        let volume_id = v.id.clone();
         let handle = thread::spawn(move || {
             let result = match lease {
                 Some(lease) => crate::nbd::attach_managed_fenced(&path, &d, signal, lease),
                 None => crate::nbd::attach_managed(&path, &d, signal),
             };
+            if let Err(ref e) = result {
+                eprintln!("NBD exporter {volume_id} ({}) exited: {e}", d.display());
+            }
             result.map_err(|e| e.to_string())
         });
         self.workers.insert(v.id.clone(), Worker { handle, stop });
@@ -223,19 +227,14 @@ impl Agent {
         }
         Err(error("NBD attach timed out"))
     }
+    pub fn writer_leases(&self) -> crate::kubernetes::writer_lease::WriterLeaseRegistry {
+        self.writer_leases.clone()
+    }
     pub fn renew_writer_lease(&mut self, id: &str, deadline: u64) -> Result<()> {
-        if !valid_id(id) || crate::kubernetes::writer_lease::boottime_ns() >= deadline {
-            return Err(error("invalid or expired writer deadline"));
-        }
-        self.writer_leases
-            .entry(id.into())
-            .or_insert_with(|| {
-                std::sync::Arc::new(crate::kubernetes::writer_lease::WriterLease::new(
-                    Duration::ZERO,
-                ))
-            })
-            .renew_until(deadline);
-        Ok(())
+        self.writer_leases.renew(id, 1, deadline)
+    }
+    pub fn renew_writer_lease_epoch(&mut self, id: &str, epoch: u64, deadline: u64) -> Result<()> {
+        self.writer_leases.renew(id, epoch, deadline)
     }
     /// Preserve divergent data for inspection; never merge it into the new branch.
     pub fn quarantine_writer(&mut self, id: &str) -> Result<()> {
@@ -266,9 +265,7 @@ impl Agent {
         Ok(())
     }
     pub fn request_writer_fence(&mut self, id: &str) {
-        if let Some(lease) = self.writer_leases.get(id) {
-            lease.expire();
-        }
+        self.writer_leases.fence(id);
         if let Some(worker) = self.workers.get(id) {
             worker.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -421,6 +418,13 @@ impl Agent {
         if matches!(v.phase.as_str(), "Staged" | "StagePending" | "NeedsRemount")
             && self.workers.get(id).is_none_or(|h| h.handle.is_finished())
         {
+            if let Some(worker) = self.workers.remove(id) {
+                match worker.handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => eprintln!("volume {id}: NBD exporter exited before unstage: {e}"),
+                    Err(_) => eprintln!("volume {id}: NBD exporter panicked"),
+                }
+            }
             self.store.phase(id, "NeedsRemount", &v.staging)?;
             return Ok("NeedsRemount".into());
         }
@@ -549,14 +553,32 @@ impl Agent {
         }
         unmount(&t)?;
         if let Some(worker) = self.workers.remove(id) {
+            let already_exited = worker.handle.is_finished();
             worker.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            worker
+            let joined = worker
                 .handle
                 .join()
-                .map_err(|_| error("NBD worker panic"))?
-                .map_err(|e| error(&e))?;
+                .map_err(|_| error("NBD worker panic"))?;
+            if let Err(e) = joined {
+                if already_exited {
+                    eprintln!("unstage {id}: reaping previously exited NBD worker: {e}");
+                } else {
+                    return Err(error(&e));
+                }
+            }
         }
-        self.store.phase(id, "Detached", "")?;
+        let pid = PathBuf::from(format!("/sys/block/nbd{}/pid", v.device));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pid.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        let health_path = self.volume_path(id)?.join("io-health");
+        let phase = if health_path.exists() && fs::read(&health_path)? != b"0" {
+            "RecoveryRequired"
+        } else {
+            "Detached"
+        };
+        self.store.phase(id, phase, "")?;
         Ok(())
     }
     pub fn delete(&mut self, id: &str) -> Result<()> {
@@ -629,6 +651,59 @@ mod tests {
         agent.store.phase(id, "Staged", "")?;
         fs::write(root.join("io-health"), b"0")?;
         assert_eq!(agent.reconcile_volume(id, 8 << 20)?, "NeedsRemount");
+        Ok(())
+    }
+    #[test]
+    fn unstage_reaps_previously_exited_worker_and_preserves_recovery_required() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let kubelet = t.path().join("kubelet");
+        fs::create_dir(&kubelet)?;
+        let mut agent = Agent::open(&t.path().join("agent"), "node-a", &kubelet)?;
+        let staging = kubelet.join("plugins/vol-exited/globalmount");
+        let staging_str = staging.to_str().unwrap().to_owned();
+        let id = "vol-exited";
+        agent.store.reserve(&LocalVolume {
+            id: id.into(),
+            bytes: 8 << 20,
+            device: 62,
+            phase: "NeedsRemount".into(),
+            staging: staging_str.clone(),
+        })?;
+        let root = agent.volume_path(id)?;
+        drop(Volume::init(&root, 8 << 20)?);
+        fs::write(root.join("io-health"), b"0")?;
+        let handle = thread::spawn(|| Err("writer lease expired; exporter self-fenced".into()));
+        while !handle.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        agent.workers.insert(
+            id.into(),
+            Worker {
+                handle,
+                stop: Default::default(),
+            },
+        );
+        agent.unstage(id, &staging_str)?;
+        assert_eq!(agent.store.get(id)?.unwrap().phase, "Detached");
+        assert!(agent.store.get(id)?.unwrap().staging.is_empty());
+
+        // When io-health records a backend failure, unstage must preserve RecoveryRequired.
+        agent.store.phase(id, "RecoveryRequired", &staging_str)?;
+        fs::write(root.join("io-health"), b"1")?;
+        let handle = thread::spawn(|| Err("backend mutation failed; recovery required".into()));
+        while !handle.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        agent.workers.insert(
+            id.into(),
+            Worker {
+                handle,
+                stop: Default::default(),
+            },
+        );
+        agent.unstage(id, &staging_str)?;
+        assert_eq!(agent.store.get(id)?.unwrap().phase, "RecoveryRequired");
+        assert!(agent.store.get(id)?.unwrap().staging.is_empty());
         Ok(())
     }
     #[test]

@@ -110,10 +110,13 @@ impl Driver {
                 self.client.clone(),
                 &namespace,
             );
-            let lease = leases
-                .get_opt(&crate::kubernetes::lease_api::name(&id))
-                .await
-                .map_err(internal)?;
+            let lease = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                leases.get_opt(&crate::kubernetes::lease_api::name(&id)),
+            )
+            .await
+            .map_err(|_| Status::deadline_exceeded("writer Lease validation timed out"))?
+            .map_err(internal)?;
             let holder = lease
                 .as_ref()
                 .and_then(crate::kubernetes::lease_api::holder);
@@ -166,6 +169,32 @@ impl Driver {
         Ok(())
     }
     pub async fn renew_writer_lease(&self, volume: &LocalReplicaVolume) -> Result<(), Status> {
+        let leases = Api::<k8s_openapi::api::coordination::v1::Lease>::namespaced(
+            self.client.clone(),
+            &std::env::var("LOCALREPLICA_NAMESPACE").unwrap_or_else(|_| NAMESPACE.into()),
+        );
+        let lease_registry = self.local(|a| Ok(a.writer_leases())).await?;
+        self.renew_writer_lease_with_api(volume, &leases, &lease_registry)
+            .await
+    }
+    pub async fn renew_writer_lease_into(
+        &self,
+        volume: &LocalReplicaVolume,
+        lease_registry: &crate::kubernetes::writer_lease::WriterLeaseRegistry,
+    ) -> Result<(), Status> {
+        let leases = Api::<k8s_openapi::api::coordination::v1::Lease>::namespaced(
+            self.client.clone(),
+            &std::env::var("LOCALREPLICA_NAMESPACE").unwrap_or_else(|_| NAMESPACE.into()),
+        );
+        self.renew_writer_lease_with_api(volume, &leases, lease_registry)
+            .await
+    }
+    async fn renew_writer_lease_with_api(
+        &self,
+        volume: &LocalReplicaVolume,
+        leases: &Api<k8s_openapi::api::coordination::v1::Lease>,
+        lease_registry: &crate::kubernetes::writer_lease::WriterLeaseRegistry,
+    ) -> Result<(), Status> {
         let Some(policy) = volume
             .spec
             .failover
@@ -182,15 +211,9 @@ impl Driver {
             .name
             .as_deref()
             .ok_or_else(|| Status::invalid_argument("volume name missing"))?;
-        let leases = Api::<k8s_openapi::api::coordination::v1::Lease>::namespaced(
-            self.client.clone(),
-            &std::env::var("LOCALREPLICA_NAMESPACE").unwrap_or_else(|_| NAMESPACE.into()),
-        );
         self.validate_recovery(volume).await?;
-        let deadline = crate::kubernetes::writer_lease::boottime_ns()
-            .saturating_add(policy.lease_duration_seconds as u64 * 1_000_000_000);
-        crate::kubernetes::lease_api::renew(
-            &leases,
+        let (_, deadline) = crate::kubernetes::lease_api::renew_with_deadline(
+            leases,
             id,
             &self.node,
             volume.spec.writer_epoch,
@@ -205,22 +228,70 @@ impl Driver {
         )
         .await
         .map_err(Status::failed_precondition)?;
-        let volume_id = id.to_owned();
         if crate::kubernetes::writer_lease::boottime_ns() >= deadline {
             return Err(Status::unavailable(
                 "writer renewal response arrived after deadline",
             ));
         }
-        self.local(move |agent| {
-            agent
-                .renew_writer_lease(&volume_id, deadline)
-                .map_err(|e| e.to_string())
-        })
-        .await?;
+        lease_registry
+            .renew(id, volume.spec.writer_epoch, deadline)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
         Ok(())
     }
     pub async fn reconcile(self) {
         use kube::api::{ListParams, Patch, PatchParams};
+        use std::collections::HashMap;
+        use std::time::Duration;
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let writer_leases = self
+            .local(|a| Ok(a.writer_leases()))
+            .await
+            .expect("local agent");
+        let lease_targets: Arc<Mutex<HashMap<String, LocalReplicaVolume>>> = Default::default();
+        let lease_notify = Arc::new(tokio::sync::Notify::new());
+        let _lease_keeper = AbortOnDrop({
+            let driver = self.clone();
+            let targets = lease_targets.clone();
+            let registry = writer_leases.clone();
+            let notify = lease_notify.clone();
+            tokio::spawn(async move {
+                loop {
+                    let snapshot: Vec<LocalReplicaVolume> = targets
+                        .lock()
+                        .map(|m| m.values().cloned().collect())
+                        .unwrap_or_default();
+                    if !snapshot.is_empty() {
+                        let _ = futures::future::join_all(snapshot.into_iter().map(|vol| {
+                            let driver = driver.clone();
+                            let registry = registry.clone();
+                            async move {
+                                let Some(id) = vol.metadata.name.clone() else {
+                                    return;
+                                };
+                                if let Err(e) =
+                                    driver.renew_writer_lease_into(&vol, &registry).await
+                                {
+                                    if crate::kubernetes::lease_api::is_fenced_error(e.message()) {
+                                        registry.fence_epoch(&id, vol.spec.writer_epoch);
+                                    }
+                                    eprintln!("writer lease {id}: {e}");
+                                }
+                            }
+                        }))
+                        .await;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = notify.notified() => {}
+                    }
+                }
+            })
+        });
         let mut replication = match std::env::var_os("LOCALREPLICA_TLS_DIR") {
             Some(directory) => {
                 let root = self
@@ -243,21 +314,55 @@ impl Driver {
             }
             None => None,
         };
+        const API_TIMEOUT: Duration = Duration::from_secs(15);
         loop {
             let mut reconcile_metric = crate::metrics::Operation::new("reconcile");
-            match self.volumes.list(&ListParams::default()).await {
+            let listed =
+                match tokio::time::timeout(API_TIMEOUT, self.volumes.list(&ListParams::default()))
+                    .await
+                {
+                    Ok(result) => result.map_err(|e| e.to_string()),
+                    Err(_) => Err("volume list timed out".into()),
+                };
+            match listed {
                 Ok(volumes) => {
                     reconcile_metric.finish(true);
+                    let mut wake_leases = false;
+                    if let Ok(mut targets) = lease_targets.lock() {
+                        let mut desired = HashMap::new();
+                        for volume in &volumes {
+                            let Some(id) = volume.metadata.name.clone() else {
+                                continue;
+                            };
+                            let deleting = volume.spec.delete_requested
+                                || volume.metadata.deletion_timestamp.is_some();
+                            if volume.spec.node_id == self.node
+                                && !deleting
+                                && volume.spec.retired_by.is_none()
+                                && volume
+                                    .spec
+                                    .failover
+                                    .as_ref()
+                                    .is_some_and(|p| p.mode == "Automatic")
+                            {
+                                if targets.get(&id).is_none_or(|old| {
+                                    old.spec.writer_epoch != volume.spec.writer_epoch
+                                }) {
+                                    wake_leases = true;
+                                }
+                                desired.insert(id, volume.clone());
+                            }
+                        }
+                        *targets = desired;
+                    }
+                    if wake_leases {
+                        lease_notify.notify_one();
+                    }
                     for volume in volumes {
                         let Some(id) = volume.metadata.name.clone() else {
                             continue;
                         };
                         let owns_writer = volume.spec.node_id == self.node;
-                        if owns_writer && let Err(e) = self.renew_writer_lease(&volume).await {
-                            reconcile_metric.finish(false);
-                            eprintln!("writer lease {id}: {e}");
-                            continue;
-                        }
                         if !owns_writer {
                             let fenced_id = id.clone();
                             let _ = self
@@ -313,17 +418,25 @@ impl Driver {
                                                 patch["status"]["replica"] =
                                                     serde_json::to_value(&state).unwrap();
                                             }
-                                            if let Err(e) = self
-                                                .volumes
-                                                .patch_status(
+                                            match tokio::time::timeout(
+                                                API_TIMEOUT,
+                                                self.volumes.patch_status(
                                                     &id,
                                                     &PatchParams::default(),
                                                     &Patch::Merge(patch),
-                                                )
-                                                .await
+                                                ),
+                                            )
+                                            .await
                                             {
-                                                reconcile_metric.finish(false);
-                                                eprintln!("replica {id} status: {e}");
+                                                Ok(Ok(_)) => {}
+                                                Ok(Err(e)) => {
+                                                    reconcile_metric.finish(false);
+                                                    eprintln!("replica {id} status: {e}");
+                                                }
+                                                Err(_) => {
+                                                    reconcile_metric.finish(false);
+                                                    eprintln!("replica {id} status: timed out");
+                                                }
                                             }
                                         }
                                     }
@@ -470,18 +583,27 @@ impl Driver {
                             }
                             continue;
                         }
-                        if volume.status.as_ref() != Some(&desired)
-                            && let Err(e) = self
-                                .volumes
-                                .patch_status(
+                        if volume.status.as_ref() != Some(&desired) {
+                            match tokio::time::timeout(
+                                API_TIMEOUT,
+                                self.volumes.patch_status(
                                     &id,
                                     &PatchParams::default(),
                                     &Patch::Merge(serde_json::json!({"metadata":{"resourceVersion":volume.metadata.resource_version},"status":{"phase":desired.phase,"reason":desired.reason,"observed_node":desired.observed_node}})),
-                                )
-                                .await
-                        {
-                            reconcile_metric.finish(false);
-                            eprintln!("volume {id} status reconcile: {e}");
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(e)) => {
+                                    reconcile_metric.finish(false);
+                                    eprintln!("volume {id} status reconcile: {e}");
+                                }
+                                Err(_) => {
+                                    reconcile_metric.finish(false);
+                                    eprintln!("volume {id} status reconcile: timed out");
+                                }
+                            }
                         }
                     }
                 }

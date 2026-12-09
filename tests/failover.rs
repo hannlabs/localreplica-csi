@@ -809,3 +809,377 @@ async fn failover_can_promote_additional_follower_and_preserves_all_copy_members
         .insert("b".into(), state);
     assert!(deleting.all_followers_deleted());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_lease_renewal_retries_409_conflict_timeout_and_rejects_fenced_lease() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let shutdown = stop.clone();
+    let lease_obj = Arc::new(Mutex::new(json!({
+        "apiVersion": "coordination.k8s.io/v1",
+        "kind": "Lease",
+        "metadata": {"name": "writer-vol-test", "namespace": NS, "resourceVersion": "1"},
+        "spec": {"holderIdentity": "a:1", "leaseDurationSeconds": 10, "renewTime": "2026-01-01T00:00:00.000000Z"}
+    })));
+    let lease_store = lease_obj.clone();
+    let inject_conflict = Arc::new(AtomicUsize::new(1));
+    let conflict_counter = inject_conflict.clone();
+    let inject_stall = Arc::new(AtomicUsize::new(0));
+    let stall_counter = inject_stall.clone();
+    let get_count = Arc::new(AtomicUsize::new(0));
+    let gets = get_count.clone();
+
+    let server = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !shutdown.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let lease_store = lease_store.clone();
+            let conflict_counter = conflict_counter.clone();
+            let stall_counter = stall_counter.clone();
+            let gets = gets.clone();
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let words: Vec<_> = line.split_whitespace().collect();
+                if words.len() < 2 {
+                    return;
+                }
+                let method = words[0].to_owned();
+                let mut size = 0;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        size = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; size];
+                if size > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                if method == "GET" {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                    if stall_counter
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                        .is_ok()
+                    {
+                        // Exceed the 2s per-call timeout for a 10s lease so retry path is exercised.
+                        thread::sleep(std::time::Duration::from_secs(3));
+                        return;
+                    }
+                    let obj = lease_store.lock().unwrap().clone();
+                    let out = serde_json::to_vec(&obj).unwrap();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        out.len()
+                    );
+                    let _ = stream.write_all(&out);
+                } else if method == "PATCH" {
+                    let patch: Value = serde_json::from_slice(&body).unwrap();
+                    let mut obj = lease_store.lock().unwrap();
+                    if conflict_counter
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                        .is_ok()
+                    {
+                        let next_rv = obj["metadata"]["resourceVersion"]
+                            .as_str()
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap()
+                            + 1;
+                        obj["metadata"]["resourceVersion"] = next_rv.to_string().into();
+                    }
+                    let (code, response) = if patch["metadata"]["resourceVersion"]
+                        != obj["metadata"]["resourceVersion"]
+                    {
+                        (
+                            409,
+                            json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","message":"RV changed","code":409}),
+                        )
+                    } else {
+                        let next_rv = obj["metadata"]["resourceVersion"]
+                            .as_str()
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap()
+                            + 1;
+                        merge(&mut obj, &patch);
+                        obj["metadata"]["resourceVersion"] = next_rv.to_string().into();
+                        (200, obj.clone())
+                    };
+                    let out = serde_json::to_vec(&response).unwrap();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        out.len()
+                    );
+                    let _ = stream.write_all(&out);
+                }
+            });
+        }
+    });
+
+    let client = kube::Client::try_from(kube::Config::new(
+        format!("http://{address}").parse().unwrap(),
+    ))
+    .unwrap();
+    let leases = kube::Api::namespaced(client, NS);
+
+    // 1. A 409 Conflict from a concurrent same-holder renewal retries cleanly and succeeds.
+    let (updated, deadline) =
+        lease_api::renew_with_deadline(&leases, "vol-test", "a", 1, 10, None, None)
+            .await
+            .unwrap();
+    assert_eq!(updated.metadata.resource_version.as_deref(), Some("3"));
+    assert!(deadline > localreplica_csi::kubernetes::writer_lease::boottime_ns());
+    // 2 attempts => 2 GETs total (single GET per attempt, not duplicate get_opt+get).
+    assert_eq!(get_count.load(Ordering::SeqCst), 2);
+
+    // 2. A stalled request times out quickly (2s for a 10s lease) and the retry succeeds.
+    inject_stall.store(1, Ordering::SeqCst);
+    let (updated, _) = lease_api::renew_with_deadline(&leases, "vol-test", "a", 1, 10, None, None)
+        .await
+        .unwrap();
+    assert_eq!(updated.metadata.resource_version.as_deref(), Some("4"));
+
+    // 3. A fenced Lease fails closed immediately and is never overwritten.
+    {
+        let mut obj = lease_obj.lock().unwrap();
+        obj["spec"]["holderIdentity"] = "fenced:1".into();
+        obj["metadata"]["resourceVersion"] = "5".into();
+    }
+    let err = lease_api::renew_with_deadline(&leases, "vol-test", "a", 1, 10, None, None)
+        .await
+        .unwrap_err();
+    assert!(lease_api::is_fenced_error(&err), "{err}");
+    assert_eq!(
+        lease_obj.lock().unwrap()["spec"]["holderIdentity"],
+        "fenced:1"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_lease_renewal_survives_stalled_reconcile_and_agent_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let env = Environment::new();
+    env.set("LOCALREPLICA_NAMESPACE", NS);
+    let t = tempfile::tempdir().unwrap();
+    let kubelet = t.path().join("kubelet");
+    std::fs::create_dir(&kubelet).unwrap();
+    let agent =
+        localreplica_csi::agent::Agent::open(&t.path().join("agent"), "a", &kubelet).unwrap();
+    let registry = agent.writer_leases();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let shutdown = stop.clone();
+    let stall_list = Arc::new(AtomicBool::new(false));
+    let stall_list_flag = stall_list.clone();
+    let patch_count = Arc::new(AtomicUsize::new(0));
+    let patches = patch_count.clone();
+    let lease_obj = Arc::new(Mutex::new(json!({
+        "apiVersion": "coordination.k8s.io/v1",
+        "kind": "Lease",
+        "metadata": {"name": "writer-vol-test", "namespace": NS, "resourceVersion": "1"},
+        "spec": {"holderIdentity": "a:1", "leaseDurationSeconds": 10, "renewTime": "2026-01-01T00:00:00.000000Z"}
+    })));
+    let lease_store = lease_obj.clone();
+    let vol_item = json!({
+        "apiVersion": "storage.localreplica.hann.in/v1alpha1",
+        "kind": "LocalReplicaVolume",
+        "metadata": {"name": "vol-test", "namespace": NS, "uid": "vol-uid", "resourceVersion": "1"},
+        "spec": {
+            "request_name": "pvc-bg",
+            "size_bytes": 8388608,
+            "node_id": "a",
+            "writer_epoch": 1,
+            "failover": {
+                "mode": "Automatic",
+                "lease_duration_seconds": 10,
+                "max_clock_skew_seconds": 2,
+                "max_checkpoint_age_seconds": 900,
+                "node_not_ready_timeout_seconds": 60
+            }
+        }
+    });
+
+    let server = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !shutdown.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let stall_list_flag = stall_list_flag.clone();
+            let patches = patches.clone();
+            let lease_store = lease_store.clone();
+            let vol_item = vol_item.clone();
+            let shutdown_conn = shutdown.clone();
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let words: Vec<_> = line.split_whitespace().collect();
+                if words.len() < 2 {
+                    return;
+                }
+                let method = words[0].to_owned();
+                let path = words[1].split('?').next().unwrap().to_owned();
+                let mut size = 0;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        size = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; size];
+                if size > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let (code, response) = if method == "GET" && path.ends_with("/localreplicavolumes")
+                {
+                    if stall_list_flag.load(Ordering::SeqCst) {
+                        for _ in 0..80 {
+                            if shutdown_conn.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
+                    (
+                        200,
+                        json!({"apiVersion":"storage.localreplica.hann.in/v1alpha1","kind":"LocalReplicaVolumeList","metadata":{"resourceVersion":"1"},"items":[vol_item]}),
+                    )
+                } else if method == "GET" && path == LEASE {
+                    (200, lease_store.lock().unwrap().clone())
+                } else if method == "PATCH" && path == LEASE {
+                    let patch: Value = serde_json::from_slice(&body).unwrap();
+                    let mut obj = lease_store.lock().unwrap();
+                    if patch["metadata"]["resourceVersion"] != obj["metadata"]["resourceVersion"] {
+                        (
+                            409,
+                            json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","message":"RV changed","code":409}),
+                        )
+                    } else {
+                        let next_rv = obj["metadata"]["resourceVersion"]
+                            .as_str()
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap()
+                            + 1;
+                        merge(&mut obj, &patch);
+                        obj["metadata"]["resourceVersion"] = next_rv.to_string().into();
+                        patches.fetch_add(1, Ordering::SeqCst);
+                        (200, obj.clone())
+                    }
+                } else if method == "PATCH" && path.ends_with("/status") {
+                    (200, vol_item)
+                } else {
+                    (
+                        404,
+                        json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","message":"not found","code":404}),
+                    )
+                };
+                let out = serde_json::to_vec(&response).unwrap();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    out.len()
+                );
+                let _ = stream.write_all(&out);
+            });
+        }
+    });
+
+    let client = kube::Client::try_from(kube::Config::new(
+        format!("http://{address}").parse().unwrap(),
+    ))
+    .unwrap();
+    let driver = Driver::node(client, agent);
+    let agent_lock = driver.agent.clone().unwrap();
+    let reconcile_task = tokio::spawn(driver.reconcile());
+
+    // Wait for initial registration + first lease renewal.
+    for _ in 0..100 {
+        if patch_count.load(Ordering::SeqCst) >= 1 && registry.get("vol-test").is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(patch_count.load(Ordering::SeqCst) >= 1);
+    let local_lease = registry.get("vol-test").unwrap();
+    assert!(local_lease.valid());
+
+    // Now stall volume listing AND hold the Agent mutex on a separate thread:
+    // background lease renewal must continue without waiting for either.
+    stall_list.store(true, Ordering::SeqCst);
+    let before = patch_count.load(Ordering::SeqCst);
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let blocker = thread::spawn(move || {
+        let _guard = agent_lock.lock().unwrap();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().unwrap();
+    for _ in 0..80 {
+        if patch_count.load(Ordering::SeqCst) > before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        patch_count.load(Ordering::SeqCst) > before,
+        "lease renewal stalled behind volume list or Agent mutex"
+    );
+    assert!(local_lease.valid());
+
+    // Fencing the Lease on the API server must immediately expire the local WriterLease.
+    {
+        let mut obj = lease_obj.lock().unwrap();
+        obj["spec"]["holderIdentity"] = "fenced:1".into();
+        obj["metadata"]["resourceVersion"] = "999".into();
+    }
+    for _ in 0..80 {
+        if !local_lease.valid() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !local_lease.valid(),
+        "fenced Lease must immediately expire local WriterLease"
+    );
+    let _ = release_tx.send(());
+    blocker.join().unwrap();
+
+    reconcile_task.abort();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+}

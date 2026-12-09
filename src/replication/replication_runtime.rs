@@ -123,7 +123,22 @@ impl Runtime {
             });
         }
         // Taking the volume lock checks for a complete, quiescent on-disk state.
-        let state = crate::Volume::open(&root)?.state()?;
+        // While not frozen, an active receiver legitimately holds LOCK; keep
+        // the previously reported follower status instead of logging an error.
+        let volume_handle = match crate::Volume::open(&root) {
+            Ok(v) => v,
+            Err(e) if !frozen && is_lock_contended(&*e) => {
+                return Ok(volume.follower_status(node).cloned().unwrap_or_else(|| {
+                    ReplicaStatus {
+                        node_id: policy.node_id.clone(),
+                        phase: "Waiting".into(),
+                        ..Default::default()
+                    }
+                }));
+            }
+            Err(e) => return Err(e),
+        };
+        let state = volume_handle.state()?;
         if state.writer_epoch != volume.spec.writer_epoch {
             return Err(error(
                 "replica writer epoch does not match desired generation",
@@ -166,3 +181,96 @@ impl Runtime {
     }
 }
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+fn is_lock_contended(err: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        err.downcast_ref::<std::fs::TryLockError>(),
+        Some(std::fs::TryLockError::WouldBlock)
+    ) || err
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::{
+        FailoverStatus, LocalReplicaVolume, ReplicaPolicy, VolumeSpec, VolumeStatus,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn receive_state_on_treats_active_receiver_lock_as_non_error_unless_frozen() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let replica_root = t.path().join("replicas");
+        std::fs::create_dir_all(&replica_root)?;
+        let id = "vol-lock-test";
+        let vol_dir = replica_root.join(id);
+        let locked = crate::Volume::init(&vol_dir, 8 << 20)?;
+        let state = locked.state()?;
+        let runtime = Runtime {
+            directory: t.path().into(),
+            tls: TlsFiles {
+                cert: t.path().join("coal.pem"),
+                key: t.path().join("coal.key"),
+                ca: t.path().join("ca.pem"),
+            },
+            receiver: Receiver::default(),
+            jobs: HashMap::new(),
+            replica_root,
+        };
+        let existing = ReplicaStatus {
+            node_id: "coal".into(),
+            phase: "Synced".into(),
+            checkpoint_seq: 42,
+            checkpoint_created_at: 1700000000,
+            writer_epoch: 1,
+            backend_volume_id: state.volume_id.clone(),
+            observed_at: 0,
+            reason: String::new(),
+        };
+        let mut volume = LocalReplicaVolume::new(
+            id,
+            VolumeSpec {
+                request_name: "pvc-lock".into(),
+                size_bytes: 8 << 20,
+                node_id: "nifty".into(),
+                writer_epoch: 1,
+                delete_requested: false,
+                replica: Some(ReplicaPolicy {
+                    node_id: "coal".into(),
+                    address: "127.0.0.1:7443".into(),
+                    server_name: "coal".into(),
+                    primary_certificate_sha256: "a".repeat(64),
+                    interval_seconds: 30,
+                }),
+                additional_replicas: vec![],
+                failover: None,
+                recovery: None,
+                retired_by: None,
+            },
+        );
+        volume.status = Some(VolumeStatus {
+            phase: "Staged".into(),
+            reason: String::new(),
+            observed_node: "nifty".into(),
+            replica: Some(existing.clone()),
+            replica_statuses: BTreeMap::from([("coal".into(), existing.clone())]),
+            failover: None,
+        });
+
+        // While LOCK is held by an active receive and not frozen, preserve existing status.
+        assert_eq!(runtime.receive_state_on(id, &volume, "coal")?, existing);
+
+        // Once freezing for failover, lock contention must still fail closed.
+        volume.status.as_mut().unwrap().failover = Some(FailoverStatus {
+            phase: "Freezing".into(),
+            source_epoch: 1,
+            ..Default::default()
+        });
+        assert!(runtime.receive_state_on(id, &volume, "coal").is_err());
+
+        drop(locked);
+        Ok(())
+    }
+}
