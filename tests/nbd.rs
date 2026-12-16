@@ -300,17 +300,195 @@ fn mounted_rolling_requests_coalesce_without_interrupting_writes() -> Result<()>
 
 #[tokio::test(flavor = "current_thread")]
 async fn expired_writer_lease_closes_idle_exporter() -> Result<()> {
+    use localreplica_csi::{
+        kubernetes::writer_lease::WriterLease,
+        nbd::{LeaseGuard, serve_fenced_with_guard},
+    };
     use std::{os::unix::net::UnixStream, sync::Arc, time::Duration};
     let t = tempfile::tempdir()?;
     let root = t.path().join("fenced");
     let volume = Volume::init(&root, 8 << 20)?;
     let (server, _client) = UnixStream::pair()?;
-    let lease = Arc::new(
-        localreplica_csi::kubernetes::writer_lease::WriterLease::new(Duration::from_millis(50)),
-    );
-    let result = localreplica_csi::nbd::serve_fenced(server, volume, lease).await;
+    let lease = Arc::new(WriterLease::new(Duration::from_millis(50)));
+    let guard = LeaseGuard {
+        suspend_window: Duration::from_millis(120),
+        io_safety_margin: Duration::from_millis(20),
+    };
+    let result = serve_fenced_with_guard(server, volume, lease, None, guard).await;
     let err = result.unwrap_err();
     assert!(err.to_string().contains("self-fenced"), "{err:?}");
+    assert_eq!(std::fs::read(root.join("io-health"))?, b"0");
     assert!(Volume::open(&root).is_ok());
+    Ok(())
+}
+
+#[test]
+fn transient_lease_expiry_suspends_nbd_io_and_control_without_disk_writes_then_resumes()
+-> Result<()> {
+    use localreplica_csi::{
+        kubernetes::writer_lease::WriterLease,
+        nbd::{LeaseGuard, serve_fenced_with_guard},
+    };
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("transient");
+    let v = Volume::init(&root, 8 << 20)?;
+    let (mut client, server) = UnixStream::pair()?;
+    client.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let lease = Arc::new(WriterLease::new(Duration::from_secs(10)));
+    let lease_for_server = lease.clone();
+    let guard = LeaseGuard {
+        suspend_window: Duration::from_secs(5),
+        io_safety_margin: Duration::from_millis(100),
+    };
+    let server_thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(serve_fenced_with_guard(
+                server,
+                v,
+                lease_for_server,
+                None,
+                guard,
+            ))
+    });
+    for _ in 0..200 {
+        if root.join("control.sock").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Baseline write succeeds while lease is valid.
+    assert_eq!(req(&mut client, 1 | (1 << 16), 0, 4096, &[7; 4096]).0, 0);
+    let initial_state = std::fs::read(root.join("state.json"))?;
+
+    // Simulate transient apiserver outage: local lease expires without explicit fence.
+    lease.expire();
+    assert!(!lease.valid());
+    assert!(!lease.fenced());
+
+    // Queue an NBD write while expired; it must block without arming io-health or mutating disk.
+    let write_done = Arc::new(AtomicBool::new(false));
+    let write_done_flag = write_done.clone();
+    let mut client_for_write = client.try_clone()?;
+    let writer = std::thread::spawn(move || {
+        let (errno, _) = req(&mut client_for_write, 1 | (1 << 16), 0, 4096, &[99; 4096]);
+        write_done_flag.store(true, Ordering::SeqCst);
+        errno
+    });
+
+    // Also queue a mutating control snapshot while expired; it must suspend too.
+    let snap_done = Arc::new(AtomicBool::new(false));
+    let snap_done_flag = snap_done.clone();
+    let root_for_snap = root.clone();
+    let snapper = std::thread::spawn(move || {
+        let res = localreplica_csi::control::snapshot(&root_for_snap).map_err(|e| e.to_string());
+        snap_done_flag.store(true, Ordering::SeqCst);
+        res
+    });
+
+    // Wait 300ms while expired: zero disk I/O, zero control mutations, exporter stays alive.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !write_done.load(Ordering::SeqCst),
+        "NBD write must not execute while lease is expired"
+    );
+    assert!(
+        !snap_done.load(Ordering::SeqCst),
+        "online snapshot must not execute while lease is expired"
+    );
+    assert_eq!(std::fs::read(root.join("io-health"))?, b"0");
+    assert_eq!(std::fs::read(root.join("state.json"))?, initial_state);
+    assert!(!server_thread.is_finished());
+
+    // Simulate apiserver recovery: lease renews before suspend_window elapses.
+    lease.renew(Duration::from_secs(10));
+    assert_eq!(writer.join().unwrap(), 0);
+    assert!(snapper.join().unwrap().is_ok());
+    assert_eq!(std::fs::read(root.join("io-health"))?, b"0");
+    assert_eq!(req(&mut client, 0, 0, 4096, &[]).1, vec![99; 4096]);
+
+    // Clean disconnect succeeds.
+    req(&mut client, 2, 0, 0, &[]);
+    server_thread.join().unwrap()?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn explicit_fence_and_stop_abort_suspended_exporter_immediately() -> Result<()> {
+    use localreplica_csi::{
+        kubernetes::writer_lease::WriterLease,
+        nbd::{LeaseGuard, serve_fenced_with_guard},
+    };
+    use std::{
+        os::unix::net::UnixStream,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    // 1. Explicit fence aborts a suspended exporter immediately despite a 60s suspend_window.
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("explicit-fence");
+    let volume = Volume::init(&root, 8 << 20)?;
+    let (server, _client) = UnixStream::pair()?;
+    let lease = Arc::new(WriterLease::new(Duration::from_secs(10)));
+    lease.expire();
+    let lease_trigger = lease.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        lease_trigger.fence();
+    });
+    let start = Instant::now();
+    let guard = LeaseGuard {
+        suspend_window: Duration::from_secs(60),
+        io_safety_margin: Duration::from_millis(100),
+    };
+    let err = serve_fenced_with_guard(server, volume, lease, None, guard)
+        .await
+        .unwrap_err();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "explicit fence took too long: {:?}",
+        start.elapsed()
+    );
+    assert!(err.to_string().contains("fenced"), "{err:?}");
+    assert_eq!(std::fs::read(root.join("io-health"))?, b"0");
+
+    // 2. Explicit stop signal also aborts a suspended exporter immediately.
+    let root2 = t.path().join("stop-signal");
+    let volume2 = Volume::init(&root2, 8 << 20)?;
+    let (server2, _client2) = UnixStream::pair()?;
+    let lease2 = Arc::new(WriterLease::new(Duration::from_secs(10)));
+    lease2.expire();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_trigger = stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        stop_trigger.store(true, Ordering::SeqCst);
+    });
+    let start2 = Instant::now();
+    let err2 = serve_fenced_with_guard(server2, volume2, lease2, Some(stop), guard)
+        .await
+        .unwrap_err();
+    assert!(
+        start2.elapsed() < Duration::from_secs(2),
+        "stop while suspended took too long: {:?}",
+        start2.elapsed()
+    );
+    assert!(err2.to_string().contains("self-fenced"), "{err2:?}");
+    assert_eq!(std::fs::read(root2.join("io-health"))?, b"0");
     Ok(())
 }

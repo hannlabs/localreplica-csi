@@ -24,9 +24,31 @@ async fn main() -> Result<()> {
             let driver =
                 localreplica_csi::driver::Driver::controller(kube::Client::try_default().await?);
             let mut coordinator = tokio::spawn(driver.clone().reconcile_failovers());
+            let mut webhook =
+                localreplica_csi::kubernetes::webhook::spawn_from_env(driver.clone()).await?;
             tokio::select! {
-                result=driver.serve(p)=>{coordinator.abort();result?;},
-                result=&mut coordinator=>{return Err(io::Error::other(format!("failover coordinator stopped: {result:?}")).into());}
+                result = driver.serve(p) => {
+                    coordinator.abort();
+                    if let Some(w) = webhook {
+                        w.abort();
+                    }
+                    result?;
+                }
+                result = &mut coordinator => {
+                    if let Some(w) = webhook {
+                        w.abort();
+                    }
+                    return Err(io::Error::other(format!("failover coordinator stopped: {result:?}")).into());
+                }
+                result = async {
+                    match webhook.as_mut() {
+                        Some(w) => w.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    coordinator.abort();
+                    return Err(io::Error::other(format!("admission webhook stopped: {result:?}")).into());
+                }
             }
         }
         "agent" if a.len() == 5 => {

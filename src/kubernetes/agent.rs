@@ -74,6 +74,56 @@ fn unmount(p: &Path) -> Result<()> {
     }
     Ok(())
 }
+trait StageOps {
+    fn is_mounted(&mut self, path: &Path) -> Result<bool>;
+    fn unmount(&mut self, path: &Path) -> Result<()>;
+    fn device_matches(&mut self, target: &Path, device: &Path) -> Result<bool>;
+    fn nbd_pid_exists(&mut self, device: u32) -> bool;
+    fn ensure_worker(&mut self, agent: &mut Agent, v: &LocalVolume) -> Result<PathBuf>;
+    fn format_ext4(&mut self, device: &Path) -> Result<()>;
+    fn mount_ext4(&mut self, device: &Path, target: &Path) -> Result<()>;
+    fn pid_wait_timeout(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+}
+struct HostStageOps;
+impl StageOps for HostStageOps {
+    fn is_mounted(&mut self, path: &Path) -> Result<bool> {
+        mounted(path)
+    }
+    fn unmount(&mut self, path: &Path) -> Result<()> {
+        unmount(path)
+    }
+    fn device_matches(&mut self, target: &Path, device: &Path) -> Result<bool> {
+        Ok(fs::metadata(target)?.dev() == fs::metadata(device)?.rdev())
+    }
+    fn nbd_pid_exists(&mut self, device: u32) -> bool {
+        Path::new(&format!("/sys/block/nbd{device}/pid")).exists()
+    }
+    fn ensure_worker(&mut self, agent: &mut Agent, v: &LocalVolume) -> Result<PathBuf> {
+        agent.ensure_worker(v)
+    }
+    fn format_ext4(&mut self, device: &Path) -> Result<()> {
+        command(
+            "mkfs.ext4",
+            &[
+                "-q",
+                "-F",
+                "-E",
+                "nodiscard,lazy_itable_init=0,lazy_journal_init=0",
+                device.to_str().unwrap(),
+            ],
+        )
+    }
+    fn mount_ext4(&mut self, device: &Path, target: &Path) -> Result<()> {
+        mount(
+            device,
+            target,
+            Some("ext4"),
+            libc::MS_NODEV | libc::MS_NOSUID,
+        )
+    }
+}
 impl Agent {
     pub fn open(root: &Path, node: &str, kubelet: &Path) -> Result<Self> {
         if node.is_empty() {
@@ -434,23 +484,123 @@ impl Agent {
             v.phase
         })
     }
+    fn reap_stale_worker(&mut self, id: &str) -> Result<()> {
+        if let Some(worker) = self.workers.remove(id) {
+            let already_exited = worker.handle.is_finished();
+            worker.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let joined = worker
+                .handle
+                .join()
+                .map_err(|_| error("NBD worker panic"))?;
+            if let Err(e) = joined {
+                if already_exited {
+                    eprintln!("stage {id}: reaping previously exited NBD worker: {e}");
+                } else {
+                    return Err(error(&e));
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn stage(&mut self, id: &str, bytes: u64, target: &str) -> Result<()> {
+        self.stage_with_ops(id, bytes, target, &mut HostStageOps)
+    }
+    fn stage_with_ops(
+        &mut self,
+        id: &str,
+        bytes: u64,
+        target: &str,
+        ops: &mut impl StageOps,
+    ) -> Result<()> {
         let root = self.volume_path(id)?;
         let target_path = self.target(target)?;
         let mut v = self.reserve(id, bytes)?;
         if !v.staging.is_empty() && v.staging != target {
             return Err(error("volume staged at another path"));
         }
-        if mounted(&target_path)? {
+        let health_unhealthy = |root: &Path| -> Result<bool> {
+            let health_path = root.join("io-health");
+            Ok(health_path.exists() && fs::read(&health_path)? != b"0")
+        };
+        let worker_live = self
+            .workers
+            .get(id)
+            .is_some_and(|h| !h.handle.is_finished());
+        if ops.is_mounted(&target_path)? {
             let device = PathBuf::from(format!("/dev/nbd{}", v.device));
-            if v.phase != "Staged" || self.workers.get(id).is_none_or(|h| h.handle.is_finished()) {
-                self.store.phase(id, "NeedsRemount", target)?;
-                return Err(error("stale session: unpublish and unstage before remount"));
+            if v.phase != "Staged" || !worker_live {
+                // Clean publication records whose Pod bind mounts are already gone.
+                let mut active_publications = 0usize;
+                for pub_target in self.store.publications(id)? {
+                    if ops.is_mounted(Path::new(&pub_target))? {
+                        active_publications += 1;
+                    } else {
+                        self.store.unpublish(id, &pub_target)?;
+                    }
+                }
+                let needs_recovery =
+                    v.phase == "RecoveryRequired" || (!worker_live && health_unhealthy(&root)?);
+                if active_publications > 0 {
+                    if needs_recovery {
+                        self.store.phase(id, "RecoveryRequired", target)?;
+                        return Err(error("volume requires explicit data recovery"));
+                    }
+                    self.store.phase(id, "NeedsRemount", target)?;
+                    return Err(error("stale session: unpublish and unstage before remount"));
+                }
+                // All publications are unmounted: safely unmount the stale staging path,
+                // reap the exited NBD worker, verify io-health == 0, and remount in place
+                // so same-node Pod recreation does not deadlock when kubelet skips
+                // NodeUnstageVolume.
+                if let Err(e) = ops.unmount(&target_path) {
+                    let phase = if needs_recovery {
+                        "RecoveryRequired"
+                    } else {
+                        "NeedsRemount"
+                    };
+                    self.store.phase(id, phase, target)?;
+                    return Err(e);
+                }
+                self.reap_stale_worker(id)?;
+                let deadline = Instant::now() + ops.pid_wait_timeout();
+                while ops.nbd_pid_exists(v.device) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                if ops.nbd_pid_exists(v.device) {
+                    let phase = if needs_recovery {
+                        "RecoveryRequired"
+                    } else {
+                        "NeedsRemount"
+                    };
+                    self.store.phase(id, phase, "")?;
+                    return Err(error("stale NBD kernel session has not released device"));
+                }
+                if v.phase == "RecoveryRequired" || health_unhealthy(&root)? {
+                    self.store.phase(id, "RecoveryRequired", "")?;
+                    return Err(error("volume requires explicit data recovery"));
+                }
+                self.store.phase(id, "Detached", "")?;
+                v.phase = "Detached".into();
+                v.staging.clear();
+            } else {
+                if !ops.device_matches(&target_path, &device)? {
+                    return Err(error("staging mount has another device"));
+                }
+                return Ok(());
             }
-            if fs::metadata(&target_path)?.dev() != fs::metadata(device)?.rdev() {
-                return Err(error("staging mount has another device"));
+        } else {
+            for pub_target in self.store.publications(id)? {
+                if !ops.is_mounted(Path::new(&pub_target))? {
+                    self.store.unpublish(id, &pub_target)?;
+                }
             }
-            return Ok(());
+            if !worker_live {
+                self.reap_stale_worker(id)?;
+                if v.phase == "RecoveryRequired" || (root.exists() && health_unhealthy(&root)?) {
+                    self.store.phase(id, "RecoveryRequired", "")?;
+                    return Err(error("volume requires explicit data recovery"));
+                }
+            }
         }
         if !root.exists() {
             let pending = root.with_extension("creating");
@@ -461,19 +611,14 @@ impl Agent {
             fs::rename(pending, &root)?;
             File::open(root.parent().unwrap())?.sync_all()?;
         }
-        let device = self.ensure_worker(&v)?;
+        if v.phase == "RecoveryRequired" || (!worker_live && health_unhealthy(&root)?) {
+            self.store.phase(id, "RecoveryRequired", "")?;
+            return Err(error("volume requires explicit data recovery"));
+        }
+        let device = ops.ensure_worker(self, &v)?;
         if matches!(v.phase.as_str(), "Reserved" | "Formatting") {
             self.store.phase(id, "Formatting", target)?;
-            command(
-                "mkfs.ext4",
-                &[
-                    "-q",
-                    "-F",
-                    "-E",
-                    "nodiscard,lazy_itable_init=0,lazy_journal_init=0",
-                    device.to_str().unwrap(),
-                ],
-            )?;
+            ops.format_ext4(&device)?;
             self.store.phase(id, "Formatted", target)?;
             v.phase = "Formatted".into();
         }
@@ -483,12 +628,7 @@ impl Agent {
         // Persist the ownership intent before mounting; a crash cannot leave an
         // untracked mount or cause a later retry to format it again.
         self.store.phase(id, "StagePending", target)?;
-        mount(
-            &device,
-            &target_path,
-            Some("ext4"),
-            libc::MS_NODEV | libc::MS_NOSUID,
-        )?;
+        ops.mount_ext4(&device, &target_path)?;
         self.store.phase(id, "Staged", target)?;
         Ok(())
     }
@@ -704,6 +844,155 @@ mod tests {
         agent.unstage(id, &staging_str)?;
         assert_eq!(agent.store.get(id)?.unwrap().phase, "RecoveryRequired");
         assert!(agent.store.get(id)?.unwrap().staging.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn stage_recovers_needs_remount_when_publications_reach_zero_and_blocks_recovery_required()
+    -> Result<()> {
+        use std::collections::HashSet;
+        struct FakeStageOps {
+            mounted_paths: HashSet<PathBuf>,
+            unmounted: Vec<PathBuf>,
+            mounted_ext4: Vec<PathBuf>,
+            formatted: usize,
+            workers_started: usize,
+            pid_polls_remaining: usize,
+        }
+        impl StageOps for FakeStageOps {
+            fn is_mounted(&mut self, path: &Path) -> Result<bool> {
+                Ok(self.mounted_paths.contains(path))
+            }
+            fn unmount(&mut self, path: &Path) -> Result<()> {
+                self.mounted_paths.remove(path);
+                self.unmounted.push(path.to_path_buf());
+                Ok(())
+            }
+            fn device_matches(&mut self, _target: &Path, _device: &Path) -> Result<bool> {
+                Ok(true)
+            }
+            fn nbd_pid_exists(&mut self, _device: u32) -> bool {
+                if self.pid_polls_remaining > 0 {
+                    self.pid_polls_remaining -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            fn ensure_worker(&mut self, agent: &mut Agent, v: &LocalVolume) -> Result<PathBuf> {
+                self.workers_started += 1;
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag = stop.clone();
+                let handle = thread::spawn(move || {
+                    while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(())
+                });
+                agent.workers.insert(v.id.clone(), Worker { handle, stop });
+                Ok(PathBuf::from(format!("/dev/nbd{}", v.device)))
+            }
+            fn format_ext4(&mut self, _device: &Path) -> Result<()> {
+                self.formatted += 1;
+                Ok(())
+            }
+            fn mount_ext4(&mut self, _device: &Path, target: &Path) -> Result<()> {
+                self.mounted_paths.insert(target.to_path_buf());
+                self.mounted_ext4.push(target.to_path_buf());
+                Ok(())
+            }
+            fn pid_wait_timeout(&self) -> Duration {
+                Duration::from_secs(1)
+            }
+        }
+
+        let t = tempfile::tempdir()?;
+        let kubelet = t.path().join("kubelet");
+        fs::create_dir(&kubelet)?;
+        let mut agent = Agent::open(&t.path().join("agent"), "node-a", &kubelet)?;
+        let staging = kubelet.join("plugins/vol-remount/globalmount");
+        let staging_str = staging.to_str().unwrap().to_owned();
+        let live_pub = kubelet.join("pods/live/volumes/vol-remount/mount");
+        let stale_pub = kubelet.join("pods/stale/volumes/vol-remount/mount");
+        let id = "vol-remount";
+        agent.store.reserve(&LocalVolume {
+            id: id.into(),
+            bytes: 8 << 20,
+            device: 61,
+            phase: "Staged".into(),
+            staging: staging_str.clone(),
+        })?;
+        agent.store.publish(id, live_pub.to_str().unwrap(), false)?;
+        agent
+            .store
+            .publish(id, stale_pub.to_str().unwrap(), false)?;
+        let root = agent.volume_path(id)?;
+        drop(Volume::init(&root, 8 << 20)?);
+        fs::write(root.join("io-health"), b"0")?;
+
+        // Exited NBD worker leaves staging mounted with 1 active + 1 stale publication.
+        let dead = thread::spawn(|| Err("writer lease expired; exporter self-fenced".into()));
+        while !dead.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        agent.workers.insert(
+            id.into(),
+            Worker {
+                handle: dead,
+                stop: Default::default(),
+            },
+        );
+        let mut ops = FakeStageOps {
+            mounted_paths: HashSet::from([staging.clone(), live_pub.clone()]),
+            unmounted: vec![],
+            mounted_ext4: vec![],
+            formatted: 0,
+            workers_started: 0,
+            pid_polls_remaining: 2,
+        };
+        let err = agent
+            .stage_with_ops(id, 8 << 20, &staging_str, &mut ops)
+            .unwrap_err();
+        assert!(err.to_string().contains("stale session"), "{err}");
+        assert_eq!(agent.store.get(id)?.unwrap().phase, "NeedsRemount");
+        // Stale unmounted publication was pruned; active mounted one remains.
+        assert_eq!(
+            agent.store.publications(id)?,
+            vec![live_pub.to_str().unwrap().to_owned()]
+        );
+        assert!(ops.unmounted.is_empty());
+        assert_eq!(ops.workers_started, 0);
+
+        // Once kubelet unpublishes the last Pod (skipping NodeUnstageVolume),
+        // stage safely tears down the stale mount, waits for nbd pid, checks io-health==0,
+        // and remounts ext4 without reformatting.
+        ops.mounted_paths.remove(&live_pub);
+        agent.stage_with_ops(id, 8 << 20, &staging_str, &mut ops)?;
+        assert_eq!(agent.store.get(id)?.unwrap().phase, "Staged");
+        assert!(agent.store.publications(id)?.is_empty());
+        assert_eq!(ops.unmounted, vec![staging.clone()]);
+        assert_eq!(ops.mounted_ext4, vec![staging.clone()]);
+        assert_eq!(ops.workers_started, 1);
+        assert_eq!(
+            ops.formatted, 0,
+            "remount must never reformat existing data"
+        );
+
+        // Stop the fake live worker and simulate a backend write failure (io-health=1):
+        // stage must unmount stale staging, mark RecoveryRequired, and refuse to remount.
+        if let Some(w) = agent.workers.remove(id) {
+            w.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = w.handle.join();
+        }
+        fs::write(root.join("io-health"), b"1")?;
+        let err = agent
+            .stage_with_ops(id, 8 << 20, &staging_str, &mut ops)
+            .unwrap_err();
+        assert!(err.to_string().contains("explicit data recovery"), "{err}");
+        assert_eq!(agent.store.get(id)?.unwrap().phase, "RecoveryRequired");
+        assert_eq!(
+            ops.workers_started, 1,
+            "must not start worker when unhealthy"
+        );
         Ok(())
     }
     #[test]

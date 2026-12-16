@@ -120,6 +120,7 @@ spec:
         - {name: LOCALREPLICA_METRICS_LISTEN, value: "0.0.0.0:9809"}
         ports:
         - {name: metrics, containerPort: 9809}
+        - {name: webhook, containerPort: 9443}
         volumeMounts:
         - {name: socket, mountPath: /csi}
       - name: provisioner
@@ -206,6 +207,17 @@ spec:
   selector: {app: localreplica-controller}
   ports:
   - {name: metrics, port: 9809, targetPort: metrics}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: localreplica-webhook
+  namespace: localreplica-system
+  labels: {app: localreplica-controller, app.kubernetes.io/part-of: localreplica-csi}
+spec:
+  selector: {app: localreplica-controller}
+  ports:
+  - {name: webhook, port: 443, targetPort: webhook}
 ---
 apiVersion: v1
 kind: Service

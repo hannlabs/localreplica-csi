@@ -17,11 +17,84 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 const MAX: usize = 32 * 1024 * 1024;
+/// Kernel NBD request timeout (`NBD_SET_TIMEOUT`). The default lease-suspension
+/// window must stay strictly below this value so an exporter self-fences before
+/// the kernel aborts in-flight requests on its own.
+const NBD_TIMEOUT_SECS: u64 = 300;
+/// Bounded lease-suspension parameters for fenced NBD exporters.
+///
+/// While the local writer lease has not been explicitly fenced (`!lease.fenced()`),
+/// the exporter suspends new NBD requests and mutating control commands once the
+/// remaining TTL falls below `io_safety_margin` (or expires) for up to
+/// `suspend_window`. Zero disk I/O or volume metadata writes happen while suspended.
+#[derive(Clone, Copy, Debug)]
+pub struct LeaseGuard {
+    pub suspend_window: Duration,
+    pub io_safety_margin: Duration,
+}
+impl Default for LeaseGuard {
+    fn default() -> Self {
+        Self {
+            suspend_window: Duration::from_secs(240),
+            io_safety_margin: Duration::from_secs(2),
+        }
+    }
+}
 fn failure(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
+}
+fn socket_hung_up(fd: i32) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: single initialized pollfd struct with non-blocking timeout 0.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+async fn wait_for_lease(
+    lease: Option<&crate::kubernetes::writer_lease::WriterLease>,
+    stop: Option<&AtomicBool>,
+    guard: LeaseGuard,
+    suspended_since: &mut Option<Instant>,
+    socket_fd: Option<i32>,
+) -> io::Result<()> {
+    let Some(lease) = lease else {
+        return Ok(());
+    };
+    loop {
+        if lease.fenced() {
+            return Err(failure("writer lease fenced; exporter self-fenced"));
+        }
+        if lease.has_margin(guard.io_safety_margin) {
+            *suspended_since = None;
+            return Ok(());
+        }
+        if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            return Err(failure(
+                "exporter stop requested while writer lease suspended; exporter self-fenced",
+            ));
+        }
+        if socket_fd.is_some_and(socket_hung_up) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "NBD socket closed while writer lease suspended",
+            ));
+        }
+        let started = *suspended_since.get_or_insert_with(Instant::now);
+        let elapsed = started.elapsed();
+        if elapsed >= guard.suspend_window {
+            return Err(failure(
+                "writer lease expired beyond suspend window; exporter self-fenced",
+            ));
+        }
+        let step = Duration::from_millis(50).min(guard.suspend_window.saturating_sub(elapsed));
+        tokio::time::sleep(step).await;
+    }
 }
 fn bounds(off: u64, len: usize, size: u64) -> bool {
     off.is_multiple_of(512)
@@ -31,7 +104,7 @@ fn bounds(off: u64, len: usize, size: u64) -> bool {
 /// Serialized requests; successful writes are always persisted, including FUA.
 /// Holds the volume lock until the session ends, preventing snapshot/mutation races.
 pub async fn serve(socket: UnixStream, volume: Volume) -> io::Result<()> {
-    serve_with_lease(socket, volume, None).await
+    serve_with_lease(socket, volume, None, None, LeaseGuard::default()).await
 }
 
 pub async fn serve_fenced(
@@ -39,13 +112,25 @@ pub async fn serve_fenced(
     volume: Volume,
     lease: Arc<crate::kubernetes::writer_lease::WriterLease>,
 ) -> io::Result<()> {
-    serve_with_lease(socket, volume, Some(lease)).await
+    serve_fenced_with_guard(socket, volume, lease, None, LeaseGuard::default()).await
+}
+
+pub async fn serve_fenced_with_guard(
+    socket: UnixStream,
+    volume: Volume,
+    lease: Arc<crate::kubernetes::writer_lease::WriterLease>,
+    stop: Option<Arc<AtomicBool>>,
+    guard: LeaseGuard,
+) -> io::Result<()> {
+    serve_with_lease(socket, volume, Some(lease), stop, guard).await
 }
 
 async fn serve_with_lease(
     mut socket: UnixStream,
     volume: Volume,
     lease: Option<Arc<crate::kubernetes::writer_lease::WriterLease>>,
+    stop: Option<Arc<AtomicBool>>,
+    guard: LeaseGuard,
 ) -> io::Result<()> {
     if lease.is_some() {
         socket.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -66,6 +151,7 @@ async fn serve_with_lease(
         File::open(&volume.root)?.sync_all()?;
     }
     let mut backend_failed = false;
+    let mut suspended_since: Option<Instant> = None;
     let state = volume.state().map_err(failure)?;
     let path = volume.active(&state).map_err(failure)?;
     let mut disk = open_image(&path, false, 0).map_err(failure)?;
@@ -74,6 +160,16 @@ async fn serve_with_lease(
     let control = crate::control::Listener::bind(&volume.root).map_err(failure)?;
     let result = async {
         loop {
+            // Do not read new NBD requests or accept mutating control commands
+            // while the writer lease is expired or within its pre-I/O safety margin.
+            wait_for_lease(
+                lease.as_deref(),
+                stop.as_deref(),
+                guard,
+                &mut suspended_since,
+                Some(socket.as_raw_fd()),
+            )
+            .await?;
             // Serialize control requests with block I/O. No request is in flight here.
             let mut fds = [
                 libc::pollfd {
@@ -88,7 +184,7 @@ async fn serve_with_lease(
                 },
             ];
             // SAFETY: valid initialized array of two pollfd entries, borrowed for this call.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, if lease.is_some() { 200 } else { -1 }) };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, if lease.is_some() { 100 } else { -1 }) };
             if rc < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == io::ErrorKind::Interrupted {
@@ -96,16 +192,21 @@ async fn serve_with_lease(
                 }
                 return Err(e);
             }
-            if lease.as_ref().is_some_and(|l| !l.valid()) {
-                // A missing API renewal is a terminal self-fence. Close the
-                // userspace socket so the kernel NBD device fails outstanding
-                // and future I/O; never keep serving from a stale writer.
-                return Err(failure("writer lease expired; exporter self-fenced"));
+            if lease.as_ref().is_some_and(|l| l.fenced()) {
+                return Err(failure("writer lease fenced; exporter self-fenced"));
             }
             if rc == 0 {
                 continue;
             }
             if fds[1].revents & libc::POLLIN != 0 {
+                wait_for_lease(
+                    lease.as_deref(),
+                    stop.as_deref(),
+                    guard,
+                    &mut suspended_since,
+                    Some(socket.as_raw_fd()),
+                )
+                .await?;
                 let (mut client, _) = control.socket.accept()?;
                 client.set_read_timeout(Some(Duration::from_secs(1)))?;
                 client.set_write_timeout(Some(Duration::from_secs(1)))?;
@@ -115,13 +216,34 @@ async fn serve_with_lease(
                 }
                 let mut maintenance=crate::metrics::Operation::new(match command[0]{b'A'=>"online_ack",b'C'=>"online_compact",b'B'=>"online_rolling",_=>"online_snapshot"});
                 if command == *b"A" {
-                    let result = (|| -> crate::Result<()> {
+                    let payload = (|| -> crate::Result<crate::State> {
                         let mut n = [0; 4]; client.read_exact(&mut n)?;
                         let n = u32::from_be_bytes(n) as usize;
                         if n > 65536 { return Err(crate::error("ack too large")); }
                         let mut b = vec![0; n]; client.read_exact(&mut b)?;
-                        volume.rolling_ack(&serde_json::from_slice(&b)?)
+                        Ok(serde_json::from_slice(&b)?)
                     })();
+                    let result = match payload {
+                        Ok(checkpoint) => {
+                            wait_for_lease(
+                                lease.as_deref(),
+                                stop.as_deref(),
+                                guard,
+                                &mut suspended_since,
+                                Some(socket.as_raw_fd()),
+                            )
+                            .await?;
+                            let res = volume.rolling_ack(&checkpoint);
+                            if lease.as_ref().is_some_and(|l| !l.valid()) {
+                                backend_failed = true;
+                                return Err(failure(
+                                    "writer lease expired during rolling ack; exporter self-fenced",
+                                ));
+                            }
+                            res
+                        }
+                        Err(e) => Err(e),
+                    };
                     maintenance.finish(result.is_ok());
                     let reply = match result {
                         Ok(()) => serde_json::json!({"status":"acknowledged"}),
@@ -134,15 +256,45 @@ async fn serve_with_lease(
                     let _ = client.write_all(b"{\"error\":\"unknown command\"}");
                     continue;
                 }
+                wait_for_lease(
+                    lease.as_deref(),
+                    stop.as_deref(),
+                    guard,
+                    &mut suspended_since,
+                    Some(socket.as_raw_fd()),
+                )
+                .await?;
                 // Flush failure is fatal: do not claim a recovery point or resume uncertain writes.
                 if let Err(e) = async { disk.flush_meta().await.map_err(failure)?; file.sync_all() }.await {
                     backend_failed = true;
                     std::os::unix::fs::FileExt::write_all_at(&health, b"1", 0)?; health.sync_all()?;
                     return Err(e);
                 }
+                if lease.as_ref().is_some_and(|l| !l.valid()) {
+                    backend_failed = true;
+                    std::os::unix::fs::FileExt::write_all_at(&health, b"1", 0)?;
+                    health.sync_all()?;
+                    return Err(failure(
+                        "writer lease expired during control flush; recovery required",
+                    ));
+                }
                 if command==*b"B" {
                     // An error can follow a committed layout change: fail closed, never resume old handles.
+                    wait_for_lease(
+                        lease.as_deref(),
+                        stop.as_deref(),
+                        guard,
+                        &mut suspended_since,
+                        Some(socket.as_raw_fd()),
+                    )
+                    .await?;
                     let checkpoint=volume.rolling_begin(8).await.map_err(failure)?;
+                    if lease.as_ref().is_some_and(|l| !l.valid()) {
+                        backend_failed = true;
+                        return Err(failure(
+                            "writer lease expired during rolling begin; exporter self-fenced",
+                        ));
+                    }
                     let current=volume.state().map_err(failure)?;let path=volume.active(&current).map_err(failure)?;
                     let candidate=open_image(&path,false,0).map_err(failure)?;candidate.qcow2_prep_io().await.map_err(failure)?;
                     disk=candidate;file=File::open(path)?;
@@ -168,6 +320,14 @@ async fn serve_with_lease(
                         );
                     }
                     Ok((next, candidate, new_file)) => {
+                        wait_for_lease(
+                            lease.as_deref(),
+                            stop.as_deref(),
+                            guard,
+                            &mut suspended_since,
+                            Some(socket.as_raw_fd()),
+                        )
+                        .await?;
                         // A commit error may be after rename; fail closed rather than write the old branch.
                         if command==*b"C" && let Err(e)=volume.archive(){let _=client.write_all(serde_json::json!({"error":e.to_string()}).to_string().as_bytes());continue;}
                         if let Err(e) = volume.save(&next) {
@@ -177,6 +337,12 @@ async fn serve_with_lease(
                                     .as_bytes(),
                             );
                             return Err(failure(e));
+                        }
+                        if lease.as_ref().is_some_and(|l| !l.valid()) {
+                            backend_failed = true;
+                            return Err(failure(
+                                "writer lease expired during control commit; exporter self-fenced",
+                            ));
                         }
                         disk = candidate;
                         file = new_file;
@@ -188,6 +354,14 @@ async fn serve_with_lease(
                 }
                 continue;
             }
+            wait_for_lease(
+                lease.as_deref(),
+                stop.as_deref(),
+                guard,
+                &mut suspended_since,
+                Some(socket.as_raw_fd()),
+            )
+            .await?;
             let mut h = [0u8; 28];
             // EOF during a request is an error; completed writes have already been flushed.
             socket.read_exact(&mut h)?;
@@ -207,13 +381,24 @@ async fn serve_with_lease(
             if op == 1 {
                 socket.read_exact(&mut buf)?;
             }
-            if lease.as_ref().is_some_and(|l| !l.valid()) { return Err(failure("writer lease expired before I/O")); }
             if op == 2 {
                 if flags != 0 || len != 0 {
                     return Err(failure("invalid disconnect"));
                 }
                 return Ok(());
             }
+            // If the lease dipped below safety margin or expired while reading the
+            // request frame (before arming io-health or touching disk), suspend here
+            // with zero disk I/O until renewal succeeds, explicit fence arrives, or
+            // the bounded suspend window elapses.
+            wait_for_lease(
+                lease.as_deref(),
+                stop.as_deref(),
+                guard,
+                &mut suspended_since,
+                Some(socket.as_raw_fd()),
+            )
+            .await?;
             let allowed_flags = match op {
                 1 => 1 << 16,
                 6 => (1 << 16) | (1 << 17),
@@ -405,7 +590,7 @@ fn attach_managed_inner(
         ioctl(&file, 0xab01, 512)?;
         ioctl(&file, 0xab07, state.size / 512)?;
         ioctl(&file, 0xab0a, 1 | 4 | 8 | 64)?;
-        ioctl(&file, 0xab09, 300)
+        ioctl(&file, 0xab09, NBD_TIMEOUT_SECS)
     })();
     if let Err(e) = setup {
         let _ = ioctl(&file, 0xab04, 0);
@@ -418,13 +603,23 @@ fn attach_managed_inner(
             let r = ioctl(f, 0xab03, 0);
             let _ = tx.send(r);
         });
+        let worker_stop = stop.clone();
         let worker = scope.spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .map_err(failure)?;
             rt.block_on(async move {
                 match lease {
-                    Some(lease) => serve_fenced(server, volume, lease).await,
+                    Some(lease) => {
+                        serve_fenced_with_guard(
+                            server,
+                            volume,
+                            lease,
+                            Some(worker_stop),
+                            LeaseGuard::default(),
+                        )
+                        .await
+                    }
                     None => serve(server, volume).await,
                 }
             })
@@ -464,18 +659,24 @@ fn attach_managed_inner(
         let backend = worker
             .join()
             .map_err(|_| error("NBD server thread panicked"))?;
-        if !disconnecting {
+        let clean_unmounted_stop =
+            disconnecting || (stop.load(Ordering::SeqCst) && matches!(mounted(&file), Ok(false)));
+        if !clean_unmounted_stop {
             crate::metrics::increment("localreplica_nbd_unexpected_exits_total", 1);
             driver_result?;
             backend?;
             return Err(error("NBD session ended unexpectedly"));
         }
-        // Kernel may close its socket without sending DISC during DISCONNECT.
+        // Kernel may close its socket without sending DISC during DISCONNECT,
+        // or a suspended worker may exit promptly when stop is requested after unmount.
         if let Err(e) = backend
             && !matches!(
                 e.kind(),
                 io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
             )
+            && !e
+                .to_string()
+                .contains("exporter stop requested while writer lease suspended")
         {
             return Err(e.into());
         }

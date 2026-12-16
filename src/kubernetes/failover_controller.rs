@@ -13,14 +13,144 @@ use kube::{
     Api,
     api::{DeleteParams, ListParams, Patch, PatchParams, Preconditions},
 };
-use std::{path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 
-fn ready(node: &Node) -> bool {
+/// Annotation recorded on a Pod instance when the LocalReplica admission webhook
+/// injects primary-node pinning into `spec.affinity.nodeAffinity`.
+/// `pod_allows_node` strips only this webhook-injected expression so real
+/// failover is never blocked by a prior primary's instance-level pin.
+pub const PINNED_PRIMARY_ANNOTATION: &str = "localreplica.hann.in/pinned-primary-node";
+
+const DEFAULT_EVICTION_BASE_COOLDOWN_SECONDS: u64 = 30;
+const DEFAULT_EVICTION_MAX_COOLDOWN_SECONDS: u64 = 120;
+const NEEDS_REMOUNT_PENDING_GRACE_SECONDS: u64 = 15;
+
+#[derive(Clone, Debug)]
+struct EvictionRecord {
+    last_evicted_at: u64,
+    last_pod_uid: String,
+    attempts: u32,
+}
+
+/// Per-volume cooldown and deduplication tracker for controlled graceful Pod
+/// evictions (`NeedsRemount` recovery and misplaced-Pod fallback).
+#[derive(Clone, Debug)]
+pub struct EvictionTracker {
+    records: HashMap<String, EvictionRecord>,
+    base_cooldown_seconds: u64,
+    max_cooldown_seconds: u64,
+}
+
+impl Default for EvictionTracker {
+    fn default() -> Self {
+        Self {
+            records: HashMap::new(),
+            base_cooldown_seconds: DEFAULT_EVICTION_BASE_COOLDOWN_SECONDS,
+            max_cooldown_seconds: DEFAULT_EVICTION_MAX_COOLDOWN_SECONDS,
+        }
+    }
+}
+
+impl EvictionTracker {
+    pub fn with_cooldown(base_cooldown_seconds: u64, max_cooldown_seconds: u64) -> Self {
+        Self {
+            records: HashMap::new(),
+            base_cooldown_seconds,
+            max_cooldown_seconds: max_cooldown_seconds.max(base_cooldown_seconds),
+        }
+    }
+
+    fn key(kind: &str, volume_id: &str) -> String {
+        format!("{kind}:{volume_id}")
+    }
+
+    pub fn clear(&mut self, kind: &str, volume_id: &str) {
+        self.records.remove(&Self::key(kind, volume_id));
+    }
+
+    pub fn should_evict(&self, kind: &str, volume_id: &str, _pod_uid: &str, now: u64) -> bool {
+        let Some(rec) = self.records.get(&Self::key(kind, volume_id)) else {
+            return true;
+        };
+        let shift = rec.attempts.saturating_sub(1).min(4);
+        let cooldown = self
+            .base_cooldown_seconds
+            .saturating_mul(1u64 << shift)
+            .min(self.max_cooldown_seconds);
+        now.saturating_sub(rec.last_evicted_at) >= cooldown
+    }
+
+    pub fn record_eviction(&mut self, kind: &str, volume_id: &str, pod_uid: &str, now: u64) {
+        let key = Self::key(kind, volume_id);
+        let entry = self.records.entry(key).or_insert(EvictionRecord {
+            last_evicted_at: 0,
+            last_pod_uid: String::new(),
+            attempts: 0,
+        });
+        entry.last_evicted_at = now;
+        entry.last_pod_uid = pod_uid.into();
+        entry.attempts = entry.attempts.saturating_add(1).min(16);
+    }
+}
+
+pub fn ready(node: &Node) -> bool {
     node.status
         .as_ref()
         .and_then(|s| s.conditions.as_ref())
         .and_then(|cs| cs.iter().find(|c| c.type_ == "Ready"))
         .is_some_and(|c| c.status == "True")
+}
+
+pub fn node_schedulable_and_ready(node: &Node) -> bool {
+    ready(node) && node.spec.as_ref().and_then(|s| s.unschedulable) != Some(true)
+}
+
+fn pod_ready(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|s| s.conditions.as_ref())
+        .and_then(|cs| cs.iter().find(|c| c.type_ == "Ready"))
+        .is_some_and(|c| c.status == "True")
+}
+
+fn pod_uses_claim(pod: &Pod, claim: &str) -> bool {
+    pod.spec
+        .as_ref()
+        .and_then(|s| s.volumes.as_ref())
+        .is_some_and(|vs| {
+            vs.iter().any(|v| {
+                v.persistent_volume_claim
+                    .as_ref()
+                    .is_some_and(|c| c.claim_name == claim)
+            })
+        })
+}
+
+fn pod_created_at(pod: &Pod) -> Option<u64> {
+    u64::try_from(pod.metadata.creation_timestamp.as_ref()?.0.timestamp()).ok()
+}
+
+fn pv_allows_multiple_nodes(pv: &PersistentVolume) -> bool {
+    let Some(required) = pv
+        .spec
+        .as_ref()
+        .and_then(|s| s.node_affinity.as_ref())
+        .and_then(|a| a.required.as_ref())
+    else {
+        return true;
+    };
+    if required.node_selector_terms.len() > 1 {
+        return true;
+    }
+    required.node_selector_terms.iter().any(|term| {
+        term.match_expressions.as_ref().is_some_and(|exprs| {
+            exprs.iter().any(|e| {
+                e.key == crate::cluster::TOPOLOGY
+                    && e.operator == "In"
+                    && e.values.as_ref().is_some_and(|vs| vs.len() > 1)
+            })
+        })
+    })
 }
 /// Kubernetes timestamps are authoritative for the current unhealthy interval.
 /// Missing/future timestamps never authorize immediate abandonment.
@@ -83,10 +213,48 @@ pub fn pod_allows_node(pod: &Pod, node: &Node) -> bool {
                 .as_ref()
         })
     {
+        let pinned_primary = pod
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(PINNED_PRIMARY_ANNOTATION))
+            .map(String::as_str);
+        let effective = if let Some(pinned) = pinned_primary {
+            let mut stripped_terms = Vec::with_capacity(required.node_selector_terms.len());
+            for term in &required.node_selector_terms {
+                let mut cloned = term.clone();
+                if let Some(exprs) = cloned.match_expressions.as_mut() {
+                    exprs.retain(|e| {
+                        !(e.key == crate::cluster::TOPOLOGY
+                            && e.operator == "In"
+                            && e.values.as_deref().is_some_and(|vs| vs == [pinned]))
+                    });
+                    if exprs.is_empty() {
+                        cloned.match_expressions = None;
+                    }
+                }
+                let has_exprs = cloned
+                    .match_expressions
+                    .as_ref()
+                    .is_some_and(|e| !e.is_empty());
+                let has_fields = cloned.match_fields.as_ref().is_some_and(|f| !f.is_empty());
+                if !has_exprs && !has_fields {
+                    // This term was solely the webhook-injected primary pin, so the
+                    // workload template itself imposes no nodeAffinity restriction here.
+                    return true;
+                }
+                stripped_terms.push(cloned);
+            }
+            k8s_openapi::api::core::v1::NodeSelector {
+                node_selector_terms: stripped_terms,
+            }
+        } else {
+            required.clone()
+        };
         let pv = PersistentVolume {
             spec: Some(k8s_openapi::api::core::v1::PersistentVolumeSpec {
                 node_affinity: Some(k8s_openapi::api::core::v1::VolumeNodeAffinity {
-                    required: Some(required.clone()),
+                    required: Some(effective),
                 }),
                 ..Default::default()
             }),
@@ -358,15 +526,52 @@ impl Driver {
         }
         Ok(())
     }
-    pub async fn reconcile_failover_volume(
+    async fn graceful_delete_pod(&self, pod: &Pod) -> Result<(), String> {
+        let api = Api::<Pod>::namespaced(
+            self.client.clone(),
+            pod.metadata
+                .namespace
+                .as_deref()
+                .ok_or("pod namespace missing")?,
+        );
+        // On healthy Ready nodes, always use graceful deletion (never grace_period_seconds=0)
+        // so kubelet completes container shutdown and NodeUnpublishVolume cleanly.
+        let params = DeleteParams {
+            grace_period_seconds: None,
+            preconditions: Some(Preconditions {
+                uid: pod.metadata.uid.clone(),
+                resource_version: pod.metadata.resource_version.clone(),
+            }),
+            ..Default::default()
+        };
+        match api
+            .delete(
+                pod.metadata.name.as_deref().ok_or("pod name missing")?,
+                &params,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(e)) if matches!(e.code, 404 | 409 | 412) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    /// Closed-loop pod recovery while the volume's current primary node is healthy:
+    /// 1. When the primary node reports `NeedsRemount`, gracefully evict stuck
+    ///    `recoverable_pod`s on `spec.node_id` so kubelet runs `NodeUnpublishVolume`
+    ///    and `NodeStageVolume` remounts the intact local filesystem.
+    /// 2. When a `recoverable_pod` landed on a non-primary node (e.g. during a
+    ///    controller/webhook restart window) and is stuck unmounted/unready while
+    ///    the primary node is Ready and schedulable, gracefully evict it so the
+    ///    workload controller recreates it onto the primary node.
+    pub async fn reconcile_healthy_primary_pods(
         &self,
         v: &LocalReplicaVolume,
         nodes: &[Node],
         pv: &PersistentVolume,
+        tracker: &mut EvictionTracker,
+        now: u64,
     ) -> Result<(), String> {
-        let Some(policy) = v.spec.failover.as_ref().filter(|p| p.mode == "Automatic") else {
-            return Ok(());
-        };
         if v.spec.delete_requested
             || v.metadata.deletion_timestamp.is_some()
             || v.spec.retired_by.is_some()
@@ -374,7 +579,179 @@ impl Driver {
             return Ok(());
         }
         let id = v.metadata.name.as_deref().ok_or("volume name missing")?;
-        let now = crate::replication_runtime::now();
+        let Some(primary) = nodes
+            .iter()
+            .find(|n| n.metadata.name.as_deref() == Some(v.spec.node_id.as_str()))
+        else {
+            return Ok(());
+        };
+        if !ready(primary) {
+            return Ok(());
+        }
+        if v.status
+            .as_ref()
+            .and_then(|s| s.failover.as_ref())
+            .is_some_and(|f| {
+                f.source_epoch == v.spec.writer_epoch
+                    && matches!(
+                        f.phase.as_str(),
+                        "WaitingForNode" | "Abandoning" | "Freezing"
+                    )
+            })
+        {
+            return Ok(());
+        }
+        let volume_phase = v
+            .status
+            .as_ref()
+            .filter(|s| s.observed_node == v.spec.node_id)
+            .map(|s| s.phase.as_str());
+        let needs_remount = volume_phase == Some("NeedsRemount");
+        if !needs_remount {
+            tracker.clear("needs-remount", id);
+        }
+        let check_wrong_node = node_schedulable_and_ready(primary)
+            && topology::admits(pv, primary)
+            && (v.spec.failover.is_some() || pv_allows_multiple_nodes(pv));
+        if !needs_remount && !check_wrong_node {
+            tracker.clear("wrong-node", id);
+            return Ok(());
+        }
+        let Some(claim) = pv.spec.as_ref().and_then(|s| s.claim_ref.as_ref()) else {
+            return Ok(());
+        };
+        let (Some(claim_name), Some(ns)) = (claim.name.as_deref(), claim.namespace.as_deref())
+        else {
+            return Ok(());
+        };
+        let pods = Api::<Pod>::namespaced(self.client.clone(), ns)
+            .list(&ListParams::default())
+            .await
+            .map_err(|_| "workload observation failed")?;
+        let claim_pods: Vec<&Pod> = pods
+            .items
+            .iter()
+            .filter(|p| pod_uses_claim(p, claim_name))
+            .collect();
+
+        if needs_remount {
+            let primary_pods: Vec<&Pod> = claim_pods
+                .iter()
+                .copied()
+                .filter(|p| {
+                    p.spec.as_ref().and_then(|s| s.node_name.as_deref())
+                        == Some(v.spec.node_id.as_str())
+                })
+                .collect();
+            let has_non_recoverable = primary_pods.iter().any(|p| !recoverable_pod(p, claim_name));
+            if !has_non_recoverable {
+                for pod in primary_pods {
+                    if pod.metadata.deletion_timestamp.is_some() {
+                        continue;
+                    }
+                    let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+                    if matches!(phase, Some("Succeeded" | "Failed")) {
+                        continue;
+                    }
+                    if phase == Some("Pending") {
+                        let old_enough = pod_created_at(pod).is_some_and(|created| {
+                            created > 0
+                                && now.saturating_sub(created)
+                                    >= NEEDS_REMOUNT_PENDING_GRACE_SECONDS
+                        });
+                        if !old_enough {
+                            continue;
+                        }
+                    }
+                    let Some(uid) = pod.metadata.uid.as_deref() else {
+                        continue;
+                    };
+                    if !tracker.should_evict("needs-remount", id, uid, now) {
+                        continue;
+                    }
+                    self.graceful_delete_pod(pod).await?;
+                    tracker.record_eviction("needs-remount", id, uid, now);
+                    break;
+                }
+            }
+        }
+
+        if check_wrong_node {
+            let mut found_misplaced = false;
+            for pod in &claim_pods {
+                let Some(assigned) = pod.spec.as_ref().and_then(|s| s.node_name.as_deref()) else {
+                    continue;
+                };
+                if assigned == v.spec.node_id {
+                    continue;
+                }
+                if pod_ready(pod)
+                    || !matches!(
+                        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+                        None | Some("Pending")
+                    )
+                {
+                    continue;
+                }
+                if !recoverable_pod(pod, claim_name) || !pod_allows_node(pod, primary) {
+                    continue;
+                }
+                found_misplaced = true;
+                if pod.metadata.deletion_timestamp.is_some() {
+                    continue;
+                }
+                let Some(uid) = pod.metadata.uid.as_deref() else {
+                    continue;
+                };
+                if !tracker.should_evict("wrong-node", id, uid, now) {
+                    continue;
+                }
+                self.graceful_delete_pod(pod).await?;
+                tracker.record_eviction("wrong-node", id, uid, now);
+                break;
+            }
+            if !found_misplaced {
+                tracker.clear("wrong-node", id);
+            }
+        }
+        Ok(())
+    }
+    pub async fn reconcile_failover_volume(
+        &self,
+        v: &LocalReplicaVolume,
+        nodes: &[Node],
+        pv: &PersistentVolume,
+    ) -> Result<(), String> {
+        let mut tracker = EvictionTracker::default();
+        self.reconcile_failover_volume_with_tracker(
+            v,
+            nodes,
+            pv,
+            &mut tracker,
+            crate::replication_runtime::now(),
+        )
+        .await
+    }
+    pub async fn reconcile_failover_volume_with_tracker(
+        &self,
+        v: &LocalReplicaVolume,
+        nodes: &[Node],
+        pv: &PersistentVolume,
+        tracker: &mut EvictionTracker,
+        now: u64,
+    ) -> Result<(), String> {
+        if v.spec.delete_requested
+            || v.metadata.deletion_timestamp.is_some()
+            || v.spec.retired_by.is_some()
+        {
+            return Ok(());
+        }
+        let Some(policy) = v.spec.failover.as_ref().filter(|p| p.mode == "Automatic") else {
+            return self
+                .reconcile_healthy_primary_pods(v, nodes, pv, tracker, now)
+                .await;
+        };
+        let id = v.metadata.name.as_deref().ok_or("volume name missing")?;
         let mut f = v
             .status
             .as_ref()
@@ -401,6 +778,8 @@ impl Driver {
                 })
         {
             self.evict_fenced_pods(v, pv, nodes).await?;
+            self.reconcile_healthy_primary_pods(v, nodes, pv, tracker, now)
+                .await?;
             let staged = v
                 .status
                 .as_ref()
@@ -480,9 +859,11 @@ impl Driver {
                 f.phase = "Idle".into();
                 f.reason = "node recovered before abandonment".into();
                 f.handoff_id.clear();
-                return self.failover_status(v, &f).await;
+                self.failover_status(v, &f).await?;
             }
-            return Ok(());
+            return self
+                .reconcile_healthy_primary_pods(v, nodes, pv, tracker, now)
+                .await;
         }
         let not_ready_since = node_not_ready_since(primary);
         if !committed {
@@ -627,6 +1008,7 @@ impl Driver {
         self.failover_status(v, &f).await
     }
     pub async fn reconcile_failovers(self) {
+        let mut tracker = EvictionTracker::default();
         loop {
             let result = async {
                 let volumes = self
@@ -642,6 +1024,7 @@ impl Driver {
                     .list(&ListParams::default())
                     .await
                     .map_err(internal)?;
+                let now = crate::replication_runtime::now();
                 for v in volumes {
                     let Some(pv) = pvs
                         .items
@@ -651,7 +1034,16 @@ impl Driver {
                         continue;
                     };
                     // No stale annotation write after a transition: publish from a fresh CR.
-                    if let Err(e) = self.reconcile_failover_volume(&v, &nodes.items, pv).await {
+                    if let Err(e) = self
+                        .reconcile_failover_volume_with_tracker(
+                            &v,
+                            &nodes.items,
+                            pv,
+                            &mut tracker,
+                            now,
+                        )
+                        .await
+                    {
                         eprintln!("failover {}: {e}", v.metadata.name.as_deref().unwrap_or(""));
                         if v.spec.failover.is_some() {
                             let mut f = v

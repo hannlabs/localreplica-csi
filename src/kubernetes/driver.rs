@@ -130,6 +130,11 @@ impl Driver {
                     );
             return if valid && allowed {
                 Ok(())
+            } else if valid && holder.is_some() {
+                Err(Status::failed_precondition(format!(
+                    "same-volume recovery is not fenced or assigned to this node: {}",
+                    crate::kubernetes::lease_api::FENCED_ERR
+                )))
             } else {
                 Err(Status::failed_precondition(
                     "same-volume recovery is not fenced or assigned to this node",

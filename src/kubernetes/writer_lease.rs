@@ -7,27 +7,32 @@
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
 #[derive(Debug)]
 pub struct WriterLease {
     deadline_ns: AtomicU64,
+    fenced: AtomicBool,
 }
 
 impl WriterLease {
     pub fn new(duration: Duration) -> Self {
         let lease = Self {
             deadline_ns: AtomicU64::new(0),
+            fenced: AtomicBool::new(false),
         };
         lease.renew(duration);
         lease
     }
 
     /// Extend this process-local lease only after the Kubernetes Lease update
-    /// has been accepted by the API server.
+    /// has been accepted by the API server. A fenced lease can never be renewed.
     pub fn renew(&self, duration: Duration) {
+        if self.fenced() {
+            return;
+        }
         let now = boottime_ns();
         let ttl = duration.as_nanos().min(u64::MAX as u128) as u64;
         self.renew_until(now.saturating_add(ttl));
@@ -36,15 +41,56 @@ impl WriterLease {
     /// Monotonically extend the local deadline so out-of-order concurrent
     /// renewals cannot shorten a newer deadline.
     pub fn renew_until(&self, deadline: u64) {
+        if self.fenced() {
+            return;
+        }
         self.deadline_ns.fetch_max(deadline, Ordering::AcqRel);
+        // Re-check fenced in case fence() raced with fetch_max.
+        if self.fenced.load(Ordering::Acquire) {
+            self.deadline_ns.store(0, Ordering::Release);
+        }
     }
 
+    /// Mark the local deadline as elapsed without recording an explicit fence.
+    /// The exporter suspends I/O while waiting for renewal within its bounded window.
     pub fn expire(&self) {
         self.deadline_ns.store(0, Ordering::Release);
     }
 
+    /// Permanently fence this lease instance (API Lease fenced, epoch advanced,
+    /// or explicit local fence request). The exporter must fail closed immediately.
+    pub fn fence(&self) {
+        self.fenced.store(true, Ordering::Release);
+        self.deadline_ns.store(0, Ordering::Release);
+    }
+
+    pub fn fenced(&self) -> bool {
+        self.fenced.load(Ordering::Acquire)
+    }
+
     pub fn valid(&self) -> bool {
-        boottime_ns() < self.deadline_ns.load(Ordering::Acquire)
+        !self.fenced() && boottime_ns() < self.deadline_ns.load(Ordering::Acquire)
+    }
+
+    pub fn remaining(&self) -> Duration {
+        if self.fenced() {
+            return Duration::ZERO;
+        }
+        let deadline = self.deadline_ns.load(Ordering::Acquire);
+        Duration::from_nanos(deadline.saturating_sub(boottime_ns()))
+    }
+
+    /// Returns true only if the lease is not fenced and has strictly more than
+    /// `margin` remaining before expiry.
+    pub fn has_margin(&self, margin: Duration) -> bool {
+        if self.fenced() {
+            return false;
+        }
+        let margin_ns = margin.as_nanos().min(u64::MAX as u128) as u64;
+        self.deadline_ns
+            .load(Ordering::Acquire)
+            .saturating_sub(boottime_ns())
+            > margin_ns
     }
 
     #[cfg(test)]
@@ -76,10 +122,13 @@ impl WriterLeaseRegistry {
             .map_err(|_| crate::error("writer lease registry poisoned"))?;
         match map.get_mut(id) {
             Some(entry) if entry.epoch == epoch => {
+                if entry.lease.fenced() {
+                    return Err(crate::error("writer lease already fenced"));
+                }
                 entry.lease.renew_until(deadline);
             }
             Some(entry) if entry.epoch < epoch => {
-                entry.lease.expire();
+                entry.lease.fence();
                 let next = Arc::new(WriterLease::new(Duration::ZERO));
                 next.renew_until(deadline);
                 entry.epoch = epoch;
@@ -109,7 +158,7 @@ impl WriterLeaseRegistry {
         if let Ok(mut map) = self.entries.lock()
             && let Some(entry) = map.remove(id)
         {
-            entry.lease.expire();
+            entry.lease.fence();
         }
     }
 
@@ -118,7 +167,7 @@ impl WriterLeaseRegistry {
             && map.get(id).is_some_and(|entry| entry.epoch <= epoch)
             && let Some(entry) = map.remove(id)
         {
-            entry.lease.expire();
+            entry.lease.fence();
         }
     }
 }
@@ -170,9 +219,28 @@ mod tests {
         let d2 = boottime_ns().saturating_add(6_000_000_000);
         registry.renew("vol-a", 2, d2).unwrap();
         assert!(!l1.valid(), "epoch advance must expire prior worker lease");
+        assert!(
+            l1.fenced(),
+            "epoch advance must explicitly fence prior worker lease"
+        );
+        l1.renew(Duration::from_secs(30));
+        assert!(
+            !l1.valid(),
+            "fenced lease must never be resurrected by renew"
+        );
         let l2 = registry.get("vol-a").unwrap();
         assert!(l2.valid());
+        assert!(!l2.fenced());
         assert!(registry.renew("vol-a", 1, d2).is_err());
+
+        // Transient expiry (expire without fence) can recover upon renewal.
+        l2.expire();
+        assert!(!l2.valid());
+        assert!(!l2.fenced());
+        assert!(!l2.has_margin(Duration::from_millis(1)));
+        l2.renew(Duration::from_secs(5));
+        assert!(l2.valid());
+        assert!(l2.has_margin(Duration::from_secs(1)));
 
         registry.fence_epoch("vol-a", 1);
         assert!(
@@ -181,6 +249,7 @@ mod tests {
         );
         registry.fence_epoch("vol-a", 2);
         assert!(!l2.valid());
+        assert!(l2.fenced());
         assert!(registry.get("vol-a").is_none());
     }
 }

@@ -33,16 +33,50 @@ impl node_server::Node for Driver {
         self.validate_recovery(&v).await?;
         self.renew_writer_lease(&v).await?;
         let id = r.volume_id.clone();
-        self.local(move |a| {
-            if let Some(recovery) = v.spec.recovery.as_ref() {
-                a.prepare_recovery(&id, v.spec.size_bytes, recovery)
-                    .map_err(|e| e.to_string())?;
-            }
+        let stage_result = self
+            .local(move |a| {
+                if let Some(recovery) = v.spec.recovery.as_ref() {
+                    a.prepare_recovery(&id, v.spec.size_bytes, recovery)
+                        .map_err(|e| e.to_string())?;
+                }
 
-            a.stage(&id, v.spec.size_bytes, &r.staging_target_path)
-                .map_err(|e| e.to_string())
-        })
-        .await?;
+                match a.stage(&id, v.spec.size_bytes, &r.staging_target_path) {
+                    Ok(()) => Ok((None, None)),
+                    Err(e) => {
+                        let local_phase = a
+                            .store
+                            .get(&id)
+                            .ok()
+                            .flatten()
+                            .map(|vol| vol.phase)
+                            .filter(|phase| {
+                                matches!(phase.as_str(), "NeedsRemount" | "RecoveryRequired")
+                            });
+                        Ok((local_phase, Some(e.to_string())))
+                    }
+                }
+            })
+            .await?;
+        if let (local_phase, Some(err)) = stage_result {
+            if let Some(phase) = local_phase {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    self.volumes.patch_status(
+                        &r.volume_id,
+                        &kube::api::PatchParams::default(),
+                        &kube::api::Patch::Merge(serde_json::json!({
+                            "status": {
+                                "phase": phase,
+                                "reason": err,
+                                "observed_node": self.node,
+                            }
+                        })),
+                    ),
+                )
+                .await;
+            }
+            return Err(Status::failed_precondition(err));
+        }
         self.volumes.patch_status(&r.volume_id,&kube::api::PatchParams::default(),&kube::api::Patch::Merge(serde_json::json!({"status":{"phase":"Staged","reason":"","observed_node":self.node}}))).await.map_err(crate::driver::internal)?;
         crate::driver::response(NodeStageVolumeResponse {})
     }
@@ -54,11 +88,32 @@ impl node_server::Node for Driver {
         if !crate::cluster::valid_id(&r.volume_id) {
             return Err(Status::invalid_argument("invalid volume id"));
         }
-        self.local(move |a| {
-            a.unstage(&r.volume_id, &r.staging_target_path)
-                .map_err(|e| e.to_string())
-        })
-        .await?;
+        let id = r.volume_id.clone();
+        let phase = self
+            .local(move |a| {
+                a.unstage(&id, &r.staging_target_path)
+                    .map_err(|e| e.to_string())?;
+                Ok(a.store.get(&id).ok().flatten().map(|vol| vol.phase))
+            })
+            .await?;
+        if let Some(phase) = phase.filter(|p| matches!(p.as_str(), "Detached" | "RecoveryRequired"))
+        {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.volumes.patch_status(
+                    &r.volume_id,
+                    &kube::api::PatchParams::default(),
+                    &kube::api::Patch::Merge(serde_json::json!({
+                        "status": {
+                            "phase": phase,
+                            "reason": "",
+                            "observed_node": self.node,
+                        }
+                    })),
+                ),
+            )
+            .await;
+        }
         crate::driver::response(NodeUnstageVolumeResponse {})
     }
     async fn node_publish_volume(
