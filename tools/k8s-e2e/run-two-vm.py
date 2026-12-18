@@ -84,15 +84,15 @@ try:
  passed('replicas=2 provisioned automatically; background mTLS delivery committed verified checkpoint files')
  poduid=server.command('printf "UID="; k3s kubectl get pod writer -o jsonpath="{.metadata.uid}"; echo').split('UID=')[1].splitlines()[0].strip()
  pv=server.command('printf "PV="; k3s kubectl get pvc replicated -o jsonpath="{.spec.volumeName}"; echo').split('PV=')[1].splitlines()[0].strip()
- worker.command('/usr/bin/busybox find /work/k3s/data -name iptables | head -1 >/work/test-iptables\niptables=$(cat /work/test-iptables)\n"$iptables" -I OUTPUT -p tcp --dport 7443 -j DROP\nfor i in $(seq 1 300); do [ -f /var/lib/localreplica/volumes/'+volume+'/pins/internal-rolling.json ] && exit 0; sleep 0.1; done; exit 1',90)
+ mount=f'/var/lib/kubelet/pods/{poduid}/volumes/kubernetes.io~csi/{pv}/mount'
+ worker.command('/usr/bin/busybox find /work/k3s/data -name iptables | head -1 >/work/test-iptables\niptables=$(cat /work/test-iptables)\n"$iptables" -I OUTPUT -p tcp --dport 7443 -j DROP\necho blocked-write >'+mount+'/blocked; sync\nfor i in $(seq 1 300); do [ -f /var/lib/localreplica/volumes/'+volume+'/pins/internal-rolling.json ] && exit 0; sleep 0.1; done; exit 1',90)
  passed('replication port blocked after initial commit; source persisted an in-flight pin')
  worker.qmp(False)
- mount=f'/var/lib/kubelet/pods/{poduid}/volumes/kubernetes.io~csi/{pv}/mount'
  worker.command(f'echo partition-write >{mount}/partition; sync; test "$(cat {mount}/value)" = replicated-payload')
  passed('primary mounted PVC continued local writes with virtual network disconnected')
  worker.qmp(True)
  worker.command('iptables=$(cat /work/test-iptables); "$iptables" -D OUTPUT -p tcp --dport 7443 -j DROP')
- server.command('k3s kubectl exec writer -- sh -ec "test -s /data/partition; sha256sum -c /data/hash"')
+ server.command('for i in $(seq 1 30); do k3s kubectl exec writer -- sh -ec "test -s /data/partition; sha256sum -c /data/hash" && exit 0; sleep 1; done; exit 1',90)
  server.command('for i in $(seq 1 300); do seq=$(k3s kubectl -n localreplica-system get localreplicavolumes '+volume+' -o jsonpath="{.status.replica.checkpoint_seq}"); [ "${seq:-0}" -gt '+str(first['checkpoint_seq'])+' ] && exit 0; sleep 2; done; exit 1',700)
  resumed=replica_state(volume);verify_layers(volume,resumed)
  passed('background retry after reconnection advanced the complete replica checkpoint')
@@ -110,6 +110,7 @@ try:
   original=server.command('printf "ORIGINAL="; k3s kubectl -n localreplica-system get localreplicavolumes -o jsonpath="{.items[0].metadata.name}"; echo').split('ORIGINAL=')[1].splitlines()[0].strip()
   snap=worker.command('printf "STATE_BEGIN\n"; cat /var/lib/localreplica/volumes/'+original+'/state.json; printf "\nSTATE_END\n"')
   floor=json.loads(snap.split('STATE_BEGIN\n')[1].split('\nSTATE_END')[0])['checkpoint_seq']
+  server.command('k3s kubectl exec recovery-writer -- sh -ec "echo sync-barrier >/data/synced; sync"')
   server.command('for i in $(seq 1 300); do n=$(k3s kubectl -n localreplica-system get localreplicavolumes '+original+' -o jsonpath="{.status.replica.checkpoint_seq}"); [ "${n:-0}" -gt '+str(floor)+' ] && exit 0; sleep 2; done; exit 1',700)
   before=replica_state(original)
   uid=server.command('printf "UID="; k3s kubectl get pod recovery-writer -o jsonpath="{.metadata.uid}"; echo').split('UID=')[1].splitlines()[0].strip()
