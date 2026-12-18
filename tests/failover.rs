@@ -1444,6 +1444,96 @@ async fn node_stage_volume_syncs_recovery_required_status_on_stage_failure() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_publish_volume_attempts_in_place_remount_and_syncs_recovery_required() {
+    use localreplica_csi::csi::{
+        NodePublishVolumeRequest, VolumeCapability, node_server::Node, volume_capability,
+    };
+    let env = Environment::new();
+    env.set("LOCALREPLICA_NAMESPACE", NS);
+    let t = tempfile::tempdir().unwrap();
+    let kubelet = t.path().join("kubelet");
+    std::fs::create_dir(&kubelet).unwrap();
+    let agent =
+        localreplica_csi::agent::Agent::open(&t.path().join("agent"), "a", &kubelet).unwrap();
+    let vol_root = agent.volume_path("vol-test").unwrap();
+    drop(localreplica_csi::Volume::init(&vol_root, 8 << 20).unwrap());
+    std::fs::write(vol_root.join("io-health"), b"1").unwrap();
+    let staging = kubelet.join("plugins/vol-test/globalmount");
+    let staging_str = staging.to_str().unwrap().to_owned();
+    let target = kubelet.join("pods/pod-new/volumes/vol-test/mount");
+    agent
+        .store
+        .reserve(&localreplica_csi::store::LocalVolume {
+            id: "vol-test".into(),
+            bytes: 8 << 20,
+            device: 60,
+            phase: "NeedsRemount".into(),
+            staging: staging_str.clone(),
+        })
+        .unwrap();
+
+    let server = ApiServer::new();
+    server.set(
+        CR,
+        json!({
+            "apiVersion": "storage.localreplica.hann.in/v1alpha1",
+            "kind": "LocalReplicaVolume",
+            "metadata": {"name": "vol-test", "namespace": NS, "uid": "vol-uid", "resourceVersion": "1"},
+            "spec": {"request_name": "pvc-sync", "size_bytes": 8388608, "node_id": "a", "writer_epoch": 1},
+            "status": {"phase": "NeedsRemount", "observed_node": "a", "reason": ""}
+        }),
+    );
+    let driver = Driver::node(server.client(), agent);
+    let capability = VolumeCapability {
+        access_type: Some(volume_capability::AccessType::Mount(
+            volume_capability::MountVolume {
+                fs_type: "ext4".into(),
+                mount_flags: vec![],
+                volume_mount_group: String::new(),
+            },
+        )),
+        access_mode: Some(volume_capability::AccessMode {
+            mode: volume_capability::access_mode::Mode::SingleNodeWriter as i32,
+        }),
+    };
+
+    // Mismatched staging path must NOT trigger in-place remount; stays at publish check.
+    let wrong_staging = kubelet.join("plugins/vol-test/other");
+    let err = driver
+        .node_publish_volume(tonic::Request::new(NodePublishVolumeRequest {
+            volume_id: "vol-test".into(),
+            staging_target_path: wrong_staging.to_str().unwrap().into(),
+            target_path: target.to_str().unwrap().into(),
+            volume_capability: Some(capability.clone()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("volume is not staged here"), "{err}");
+
+    // Matching staging path enters in-place remount even when kubelet skipped NodeStageVolume,
+    // detects io-health=1, blocks remount, and mirrors RecoveryRequired to CR status.
+    let err = driver
+        .node_publish_volume(tonic::Request::new(NodePublishVolumeRequest {
+            volume_id: "vol-test".into(),
+            staging_target_path: staging_str,
+            target_path: target.to_str().unwrap().into(),
+            volume_capability: Some(capability),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("explicit data recovery"), "{err}");
+    assert_eq!(
+        server.volume().status.unwrap().phase,
+        "RecoveryRequired",
+        "NodePublishVolume in-place remount must mirror RecoveryRequired to CR status"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webhook_pins_existing_and_new_dual_node_pvs_allows_failover_and_reconcile_recovers_misplaced_pods()
  {
     use localreplica_csi::kubernetes::{

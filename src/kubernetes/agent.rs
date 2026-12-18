@@ -632,6 +632,21 @@ impl Agent {
         self.store.phase(id, "Staged", target)?;
         Ok(())
     }
+    pub fn needs_in_place_remount(&self, id: &str, staging: &str) -> Result<bool> {
+        if staging.is_empty() {
+            return Ok(false);
+        }
+        let Some(v) = self.store.get(id)? else {
+            return Ok(false);
+        };
+        let worker_live = self
+            .workers
+            .get(id)
+            .is_some_and(|h| !h.handle.is_finished());
+        Ok(!worker_live
+            && v.staging == staging
+            && matches!(v.phase.as_str(), "NeedsRemount" | "Staged" | "StagePending"))
+    }
     pub fn publish(&mut self, id: &str, staging: &str, target: &str, readonly: bool) -> Result<()> {
         let s = self.target(staging)?;
         let t = self.target(target)?;
@@ -993,6 +1008,61 @@ mod tests {
             ops.workers_started, 1,
             "must not start worker when unhealthy"
         );
+        Ok(())
+    }
+    #[test]
+    fn needs_in_place_remount_guards_phase_worker_and_staging_path() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let kubelet = t.path().join("kubelet");
+        fs::create_dir(&kubelet)?;
+        let mut agent = Agent::open(&t.path().join("agent"), "node-a", &kubelet)?;
+        let staging = kubelet.join("plugins/vol-pub/globalmount");
+        let staging_str = staging.to_str().unwrap().to_owned();
+        let other_staging = kubelet.join("plugins/vol-pub/other");
+        let other_str = other_staging.to_str().unwrap().to_owned();
+        let id = "vol-pub";
+        agent.store.reserve(&LocalVolume {
+            id: id.into(),
+            bytes: 8 << 20,
+            device: 62,
+            phase: "NeedsRemount".into(),
+            staging: staging_str.clone(),
+        })?;
+        assert!(agent.needs_in_place_remount(id, &staging_str)?);
+        assert!(!agent.needs_in_place_remount(id, "")?);
+        assert!(!agent.needs_in_place_remount(id, &other_str)?);
+
+        // Live worker means the volume is already staged; do not re-stage.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        });
+        agent.workers.insert(id.into(), Worker { handle, stop });
+        assert!(!agent.needs_in_place_remount(id, &staging_str)?);
+        if let Some(w) = agent.workers.remove(id) {
+            w.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = w.handle.join();
+        }
+
+        for (phase, expected) in [
+            ("Staged", true),
+            ("StagePending", true),
+            ("NeedsRemount", true),
+            ("RecoveryRequired", false),
+            ("Detached", false),
+            ("Reserved", false),
+        ] {
+            agent.store.phase(id, phase, &staging_str)?;
+            assert_eq!(
+                agent.needs_in_place_remount(id, &staging_str)?,
+                expected,
+                "phase={phase}"
+            );
+        }
         Ok(())
     }
     #[test]

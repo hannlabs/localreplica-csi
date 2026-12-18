@@ -53,7 +53,7 @@ parameters:
 节点在向 Kubernetes API 续租之前，使用 CLOCK_BOOTTIME 计算本地截止时间；API 返回不会延长原截止时间。`WriterLease` 明确区分显式围栏撤销（API Lease 被置为 `fenced:<epoch>`、epoch 推进、`request_writer_fence`）与控制面短暂抖动导致的续租暂不可用：
 - 一旦显式围栏撤销，NBD 导出器立即断开关闭 socket 自封禁；
 - 若仅是续租暂未到达或剩余租约不足安全余量（默认 2 秒），导出器在低于内核 `NBD_SET_TIMEOUT`（300 秒）的有界挂起窗口（默认 240 秒）内暂停读取/执行新 NBD 请求与变更型控制命令，期间**零底层磁盘读写与控制元数据写入**；控制面恢复且续租成功后无缝继续服务，避免误杀 NBD socket 触发 `ext4` 不可逆 shutdown；若超挂起上限仍未续租成功或写入落盘期间跨过租约截止线，立即自封禁失败关闭。
-- 若因节点 DaemonSet 重启或超长断联进入 `NeedsRemount` 且主节点保持 `Ready`、无切主/删除/退役，控制器会带 `uid`/`resourceVersion` 前置条件与退避去重优雅删除运行在主节点上的单 PVC 托管 Pod；当所有已挂载 publication 归零后，`NodeStageVolume` 原地安全卸载旧全局挂载、回收退出 worker、校验 `io-health == 0` 并重新挂载 `ext4`（若 `io-health != 0` 则转入 `RecoveryRequired` 拒绝自动重挂）。
+- 若因节点 DaemonSet 重启或超长断联进入 `NeedsRemount` 且主节点保持 `Ready`、无切主/删除/退役，控制器会带 `uid`/`resourceVersion` 前置条件与退避去重优雅删除运行在主节点上的单 PVC 托管 Pod；当所有已挂载 publication 归零后，`NodeStageVolume`（以及 kubelet 复用旧全局挂载而跳过 Stage 直接调用的 `NodePublishVolume`）原地安全卸载旧全局挂载、回收退出 worker、校验 `io-health == 0` 并重新挂载 `ext4`（若 `io-health != 0` 则转入 `RecoveryRequired` 拒绝自动重挂）。
 
 节点恢复通信后读取当前归属，已被放弃的 epoch 不能续租或 Publish。
 

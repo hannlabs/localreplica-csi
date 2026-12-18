@@ -139,16 +139,70 @@ impl node_server::Node for Driver {
         }
         self.validate_recovery(&v).await?;
         self.renew_writer_lease(&v).await?;
-        self.local(move |a| {
-            a.publish(
-                &r.volume_id,
-                &r.staging_target_path,
-                &r.target_path,
-                r.readonly,
+        let id = r.volume_id.clone();
+        let staging = r.staging_target_path.clone();
+        let target = r.target_path.clone();
+        let readonly = r.readonly;
+        let size_bytes = v.spec.size_bytes;
+        let allow_remount = v.spec.recovery.is_none();
+        let (phase_update, publish_err) = self
+            .local(move |a| {
+                // When kubelet keeps a stale global mount across same-node Pod
+                // recreation, it skips both NodeUnstageVolume and NodeStageVolume
+                // and calls NodePublishVolume directly. Reuse stage()'s guarded
+                // in-place remount path once all old publications are gone.
+                let mut restaged = false;
+                if allow_remount
+                    && a.needs_in_place_remount(&id, &staging)
+                        .map_err(|e| e.to_string())?
+                {
+                    match a.stage(&id, size_bytes, &staging) {
+                        Ok(()) => restaged = true,
+                        Err(e) => {
+                            let local_phase = a
+                                .store
+                                .get(&id)
+                                .ok()
+                                .flatten()
+                                .map(|vol| vol.phase)
+                                .filter(|phase| {
+                                    matches!(phase.as_str(), "NeedsRemount" | "RecoveryRequired")
+                                });
+                            return Ok((local_phase, Some(e.to_string())));
+                        }
+                    }
+                }
+                match a.publish(&id, &staging, &target, readonly) {
+                    Ok(()) => Ok((restaged.then(|| "Staged".to_owned()), None)),
+                    Err(e) => Ok((restaged.then(|| "Staged".to_owned()), Some(e.to_string()))),
+                }
+            })
+            .await?;
+        if let Some(phase) = phase_update {
+            let reason = if phase == "Staged" {
+                ""
+            } else {
+                publish_err.as_deref().unwrap_or("")
+            };
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.volumes.patch_status(
+                    &r.volume_id,
+                    &kube::api::PatchParams::default(),
+                    &kube::api::Patch::Merge(serde_json::json!({
+                        "status": {
+                            "phase": phase,
+                            "reason": reason,
+                            "observed_node": self.node,
+                        }
+                    })),
+                ),
             )
-            .map_err(|e| e.to_string())
-        })
-        .await?;
+            .await;
+        }
+        if let Some(err) = publish_err {
+            return Err(Status::failed_precondition(err));
+        }
         crate::driver::response(NodePublishVolumeResponse {})
     }
     async fn node_unpublish_volume(
