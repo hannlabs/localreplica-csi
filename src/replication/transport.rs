@@ -123,13 +123,16 @@ pub fn send(root: &Path, s: &mut (impl Read + Write)) -> Result<State> {
         }
         let p = root.join(&layer.name);
         regular(&p)?;
-        if hash(&p)? != layer.sha256 {
-            return Err(error("source checksum mismatch"));
-        }
         let mut f = File::open(p)?;
         let len = f.metadata()?.len();
         put(s, &len)?;
         let (offset, digest): (u64, String) = get(s)?;
+        if offset == len && digest == layer.sha256 {
+            continue;
+        }
+        if hash(&root.join(&layer.name))? != layer.sha256 {
+            return Err(error("source checksum mismatch"));
+        }
         if offset > len || prefix(&mut f, offset)? != digest {
             return Err(error("resume prefix mismatch"));
         }
@@ -179,19 +182,22 @@ pub fn receive(root: &Path, volume_id: &str, s: &mut (impl Read + Write)) -> Res
             return Err(error("invalid layer manifest"));
         }
     }
-    if root.join("state.json").exists() {
-        let old = v.state()?;
-        if old.active.is_some()
+    let old = if root.join("state.json").exists() {
+        Some(v.state()?)
+    } else {
+        None
+    };
+    if let Some(old) = &old
+        && (old.active.is_some()
             || old.volume_id != state.volume_id
             || old.size != state.size
             || old.writer_epoch > state.writer_epoch
             || old.generation > state.generation
             || old.checkpoint_seq > state.checkpoint_seq
             || (old.checkpoint_seq == state.checkpoint_seq
-                && fingerprint(&old)? != fingerprint(&state)?)
-        {
-            return Err(error("receiver branch conflict"));
-        }
+                && fingerprint(old)? != fingerprint(&state)?))
+    {
+        return Err(error("receiver branch conflict"));
     }
     for l in &state.layers {
         let len: u64 = get(s)?;
@@ -203,20 +209,25 @@ pub fn receive(root: &Path, volume_id: &str, s: &mut (impl Read + Write)) -> Res
         regular(&target)?;
         regular(&partial)?;
         let exists = target.exists();
-        if exists && (hash(&target)? != l.sha256 || fs::metadata(&target)?.len() != len) {
-            return Err(error("existing layer conflict"));
+        if exists {
+            let published = old.as_ref().is_some_and(|old| {
+                old.layers
+                    .iter()
+                    .any(|known| known.name == l.name && known.sha256 == l.sha256)
+            });
+            if fs::metadata(&target)?.len() != len || (!published && hash(&target)? != l.sha256) {
+                return Err(error("existing layer conflict"));
+            }
+            put(s, &(len, l.sha256.clone()))?;
+            continue;
         }
         let mut f = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(if exists { &target } else { &partial })?;
-        let offset = if exists {
-            f.metadata()?.len()
-        } else {
-            resume_partial(&mut f, &partial, &l.sha256, len)?
-        };
+            .open(&partial)?;
+        let offset = resume_partial(&mut f, &partial, &l.sha256, len)?;
         if offset > len {
             return Err(error("partial too large"));
         }
@@ -249,17 +260,13 @@ pub fn receive(root: &Path, volume_id: &str, s: &mut (impl Read + Write)) -> Res
             )?;
         }
         f.sync_all()?;
-        if hash(if exists { &target } else { &partial })? != l.sha256 {
-            if !exists {
-                fs::remove_file(&partial)?;
-                fs::remove_file(progress_path(&partial))?;
-            }
+        if hash(&partial)? != l.sha256 {
+            fs::remove_file(&partial)?;
+            fs::remove_file(progress_path(&partial))?;
             return Err(error("image checksum mismatch"));
         }
-        if !exists {
-            fs::rename(&partial, target)?;
-            fs::remove_file(progress_path(&partial))?;
-        }
+        fs::rename(&partial, target)?;
+        fs::remove_file(progress_path(&partial))?;
     }
     // Parse all headers and verify that backing references match this manifest exactly.
     for (i, l) in state.layers.iter().enumerate() {
@@ -283,10 +290,14 @@ pub fn receive(root: &Path, volume_id: &str, s: &mut (impl Read + Write)) -> Res
             }
         }
     }
-    if root.join("state.json").exists() {
-        v.archive()?;
+    if old.as_ref().map(fingerprint).transpose()? != Some(fingerprint(&state)?) {
+        if old.is_some() {
+            v.archive()?;
+        }
+        // Every new layer was fully hashed above; unchanged published layers are
+        // immutable. Do not undo the fast path by rehashing them in save/replay.
+        crate::durable::publish_preverified(root, &state)?;
     }
-    v.save(&state)?;
     put(s, &fingerprint(&state)?)?;
     if let Err(e) = v.expire_history().and_then(|_| v.gc(true)) {
         eprintln!("receiver cleanup deferred: {e}");
@@ -369,4 +380,192 @@ pub fn receive_once_on(
         volume_id,
         &mut StreamOwned::new(ServerConnection::new(Arc::new(config))?, tcp),
     )
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use std::io::Cursor;
+    // Exercise the real framing and filesystem paths without a socket syscall.
+    struct Frames {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+    impl Frames {
+        fn new(input: Vec<u8>) -> Self {
+            Self {
+                input: Cursor::new(input),
+                output: vec![],
+            }
+        }
+    }
+    impl Read for Frames {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(b)
+        }
+    }
+    impl Write for Frames {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn offsets(root: &Path, state: &State, offsets: &[u64]) -> Result<Vec<u8>> {
+        let mut replies = vec![];
+        for (layer, &offset) in state.layers.iter().zip(offsets) {
+            let digest = prefix(&mut File::open(root.join(&layer.name))?, offset)?;
+            put(&mut replies, &(offset, digest))?;
+        }
+        put(&mut replies, &fingerprint(state)?)?;
+        Ok(replies)
+    }
+    fn payload(root: &Path, state: &State, positions: &[u64]) -> Result<Vec<u8>> {
+        let mut stream = Frames::new(offsets(root, state, positions)?);
+        send(root, &mut stream)?;
+        Ok(stream.output)
+    }
+    fn hash_bytes(path: &Path) -> u64 {
+        crate::engine::volume::HASH_BYTES.with(|c| c.borrow().get(path).copied().unwrap_or(0))
+    }
+    fn clear_hashes() {
+        crate::engine::volume::HASH_BYTES.with(|c| c.borrow_mut().clear());
+    }
+    #[tokio::test]
+    async fn hundred_kilobyte_cut_commits_chunk_then_resumes_and_skips_published_base() -> Result<()>
+    {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("a");
+        let dst = t.path().join("b");
+        let v = Volume::init(&root, 8 << 20)?;
+        v.write(0, &vec![29; 1 << 20]).await?;
+        let cp = v.rolling_begin(32).await?;
+        let bytes = payload(&root, &cp, &[0])?;
+        let mut stream = Frames::new(bytes[..100_000].to_vec());
+        assert!(receive(&dst, &cp.volume_id, &mut stream).is_err());
+        let partial = dst.join(format!("{}.partial", cp.layers[0].name));
+        let progress: Progress = serde_json::from_slice(&fs::read(progress_path(&partial))?)?;
+        assert_eq!(progress.committed, CHUNK as u64);
+        assert_eq!(fs::metadata(&partial)?.len(), progress.committed);
+        // An uncommitted tail is trimmed; the durable progress survives.
+        OpenOptions::new()
+            .append(true)
+            .open(&partial)?
+            .write_all(&[7; 137])?;
+        let mut stream = Frames::new(payload(&root, &cp, &[progress.committed])?);
+        receive(&dst, &cp.volume_id, &mut stream)?;
+        let (offset, _): (u64, String) = get(&mut Cursor::new(stream.output))?;
+        assert_eq!(offset, progress.committed);
+        v.rolling_ack(&cp)?;
+        v.write(2 << 20, &[30; 512]).await?;
+        let cp = v.rolling_begin(32).await?;
+        let baseline_len = fs::metadata(root.join(&cp.layers[0].name))?.len();
+        clear_hashes();
+        let bytes = payload(&root, &cp, &[baseline_len, 0])?;
+        assert_eq!(
+            hash_bytes(&root.join(&cp.layers[0].name)),
+            0,
+            "sender reread baseline"
+        );
+        assert!(hash_bytes(&root.join(&cp.layers[1].name)) > 0);
+        clear_hashes();
+        receive(&dst, &cp.volume_id, &mut Frames::new(bytes))?;
+        assert_eq!(
+            hash_bytes(&dst.join(&cp.layers[0].name)),
+            0,
+            "publication reread baseline"
+        );
+        let delta_len = fs::metadata(dst.join(&cp.layers[1].name))?.len();
+        assert_eq!(
+            hash_bytes(&dst.join(format!("{}.partial", cp.layers[1].name))),
+            delta_len,
+            "new delta must be hashed once"
+        );
+        let stamp = fs::metadata(dst.join("state.json"))?.modified()?;
+        let lengths: Vec<_> = cp
+            .layers
+            .iter()
+            .map(|l| fs::metadata(root.join(&l.name)).map(|m| m.len()))
+            .collect::<std::io::Result<_>>()?;
+        clear_hashes();
+        let bytes = payload(&root, &cp, &lengths)?;
+        receive(&dst, &cp.volume_id, &mut Frames::new(bytes))?;
+        assert_eq!(fs::metadata(dst.join("state.json"))?.modified()?, stamp);
+        for l in &cp.layers {
+            assert_eq!(hash_bytes(&dst.join(&l.name)), 0);
+            assert_eq!(hash_bytes(&root.join(&l.name)), 0);
+        }
+        let follower = Volume::open(&dst)?;
+        assert_eq!(follower.read(2 << 20, 512).await?, vec![30; 512]);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn damaged_progress_and_short_durable_file_preserve_old_publication() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("a");
+        let dst = t.path().join("b");
+        let v = Volume::init(&root, 8 << 20)?;
+        v.write(0, &vec![1; 1 << 20]).await?;
+        let first = v.rolling_begin(32).await?;
+        receive(
+            &dst,
+            &first.volume_id,
+            &mut Frames::new(payload(&root, &first, &[0])?),
+        )?;
+        let published = fs::read(dst.join("state.json"))?;
+        v.rolling_ack(&first)?;
+        v.write(0, &vec![2; 1 << 20]).await?;
+        let next = v.rolling_begin(32).await?;
+        let baseline_len = fs::metadata(root.join(&next.layers[0].name))?.len();
+        let full = payload(&root, &next, &[baseline_len, 0])?;
+        assert!(
+            receive(
+                &dst,
+                &next.volume_id,
+                &mut Frames::new(full[..100_000].to_vec())
+            )
+            .is_err()
+        );
+        let partial = dst.join(format!("{}.partial", next.layers[1].name));
+        let marker = progress_path(&partial);
+        let valid = fs::read(&marker)?;
+        let progress: Progress = serde_json::from_slice(&valid)?;
+        fs::write(&marker, b"{")?;
+        assert!(receive(&dst, &next.volume_id, &mut Frames::new(full.clone())).is_err());
+        assert_eq!(fs::read(dst.join("state.json"))?, published);
+        fs::write(&marker, valid)?;
+        OpenOptions::new()
+            .write(true)
+            .open(&partial)?
+            .set_len(progress.committed - 1)?;
+        assert!(receive(&dst, &next.volume_id, &mut Frames::new(full)).is_err());
+        assert_eq!(fs::read(dst.join("state.json"))?, published);
+        assert!(root.join("pins/internal-rolling.json").exists());
+        assert_eq!(Volume::open(&dst)?.read(0, 512).await?, vec![1; 512]);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn corrupt_chunk_and_unpublished_existing_layer_never_publish() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("a");
+        let dst = t.path().join("b");
+        let v = Volume::init(&root, 8 << 20)?;
+        v.write(0, &[7; 65536]).await?;
+        let cp = v.rolling_begin(32).await?;
+        let mut bytes = payload(&root, &cp, &[0])?;
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        assert!(receive(&dst, &cp.volume_id, &mut Frames::new(bytes)).is_err());
+        assert!(!dst.join("state.json").exists());
+        // An existing but unpublished layer is hashed once, using read-only access.
+        fs::copy(root.join(&cp.layers[0].name), dst.join(&cp.layers[0].name))?;
+        let len = fs::metadata(root.join(&cp.layers[0].name))?.len();
+        let bytes = payload(&root, &cp, &[len])?;
+        clear_hashes();
+        receive(&dst, &cp.volume_id, &mut Frames::new(bytes))?;
+        assert_eq!(hash_bytes(&dst.join(&cp.layers[0].name)), len);
+        Ok(())
+    }
 }

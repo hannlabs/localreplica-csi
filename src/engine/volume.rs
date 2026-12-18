@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -57,20 +57,39 @@ pub(crate) fn valid_name(n: &str) -> bool {
         && n.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HASH_BYTES: std::cell::RefCell<std::collections::BTreeMap<PathBuf, u64>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
 pub(crate) fn hash(p: &Path) -> Result<String> {
+    hash_guarded(p, &|| Ok(()))
+}
+fn hash_guarded(p: &Path, gate: &dyn Fn() -> Result<()>) -> Result<String> {
     let mut f = File::open(p)?;
     let mut h = Sha256::new();
     let mut b = vec![0; 65536];
     loop {
+        gate()?;
         let n = f.read(&mut b)?;
         if n == 0 {
             break;
         }
+        #[cfg(test)]
+        HASH_BYTES.with(|counts| *counts.borrow_mut().entry(p.to_owned()).or_default() += n as u64);
         h.update(&b[..n]);
     }
     Ok(format!("{:x}", h.finalize()))
 }
 pub(crate) fn create_image(path: &Path, size: u64, parent: Option<&str>) -> Result<()> {
+    create_image_guarded(path, size, parent, &|| Ok(()))
+}
+fn create_image_guarded(
+    path: &Path,
+    size: u64,
+    parent: Option<&str>,
+    gate: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    gate()?;
     capacity::validate(size)?;
     let (t, b, _) = Qcow2Header::calculate_meta_params(size, 16, 4, 512);
     let len = usize::try_from((2 + u64::from(t.1) + u64::from(b.1)) * 65536)?;
@@ -91,8 +110,11 @@ pub(crate) fn create_image(path: &Path, size: u64, parent: Option<&str>) -> Resu
         buf[16..20].copy_from_slice(&(p.len() as u32).to_be_bytes());
         buf[4096..4096 + p.len()].copy_from_slice(p.as_bytes());
     }
+    gate()?;
     let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+    gate()?;
     f.write_all(&buf)?;
+    gate()?;
     f.sync_all()?;
     Ok(())
 }
@@ -308,6 +330,31 @@ impl Volume {
         }
         Ok(b)
     }
+    /// Read-only scheduling hint. Any concurrent change or parse failure causes replication.
+    pub fn idle_checkpoint(root: &Path) -> Result<Option<State>> {
+        if root.join("pins/internal-rolling.json").exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(root.join("state.json"))?;
+        let state: State = serde_json::from_slice(&bytes)?;
+        let Some(active) = &state.active else {
+            return Ok(None);
+        };
+        if !valid_name(active)
+            || state.layers.is_empty()
+            || !allocated_clusters(&root.join(active))?.is_empty()
+            || fs::read(root.join("state.json"))? != bytes
+            || root.join("pins/internal-rolling.json").exists()
+        {
+            return Ok(None);
+        }
+        Ok(Some(state))
+    }
+    /// True only when the writable overlay has no allocated guest clusters.
+    pub fn active_is_clean(&self) -> Result<bool> {
+        let state = self.state()?;
+        Ok(allocated_clusters(&self.active(&state)?)?.is_empty())
+    }
     pub fn snapshot(&self) -> Result<State> {
         let mut metric = crate::metrics::Operation::new("snapshot");
         let s = self.prepare_snapshot()?;
@@ -347,6 +394,44 @@ impl Volume {
             .ok_or_else(|| error("checkpoint sequence overflow"))?;
         Ok(s)
     }
+    // Copy the live overlay before changing its backing header. The original remains
+    // recoverable until RollingIntent publishes the replacement chain.
+    pub(crate) fn finish_online_compact(
+        &self,
+        mut base: State,
+        gate: &dyn Fn() -> Result<()>,
+    ) -> Result<State> {
+        gate()?;
+        let current = self.state()?;
+        let delta = name();
+        let path = self.root.join(&delta);
+        fs::copy(self.active(&current)?, &path)?;
+        durable::boundary("online:delta-copied");
+        gate()?;
+        let parent = &base.layers[0].name;
+        let mut file = OpenOptions::new().write(true).open(&path)?;
+        file.seek(SeekFrom::Start(8))?;
+        file.write_all(&4096u64.to_be_bytes())?;
+        file.write_all(&(parent.len() as u32).to_be_bytes())?;
+        gate()?;
+        file.seek(SeekFrom::Start(4096))?;
+        file.write_all(parent.as_bytes())?;
+        gate()?;
+        file.sync_all()?;
+        durable::boundary("online:delta-rebased");
+        base.layers.push(Layer {
+            name: delta.clone(),
+            sha256: hash_guarded(&path, gate)?,
+        });
+        let active = base
+            .active
+            .as_ref()
+            .ok_or_else(|| error("missing prepared active"))?;
+        gate()?;
+        fs::remove_file(self.root.join(active))?;
+        create_image_guarded(&self.root.join(active), base.size, Some(&delta), gate)?;
+        Ok(base)
+    }
     /// Build and verify an independent baseline. Caller must serialize all I/O.
     pub(crate) async fn prepare_compact(&self) -> Result<State> {
         self.ensure_mutable()?;
@@ -355,71 +440,7 @@ impl Volume {
                 "transfer in flight; wait for receiver acknowledgement before compaction",
             ));
         }
-        let mut state = self.state()?;
-        state.checkpoint_created_at = crate::metrics::now();
-        let reservation = capacity::Reservation::acquire(
-            &self.root,
-            state
-                .size
-                .checked_add(state.size / 8)
-                .ok_or_else(|| error("compaction space overflow"))?,
-        )?;
-        let source_path = self.active(&state)?;
-        let source = open_image(&source_path, true, 0)?;
-        source.qcow2_prep_io().await?;
-        let base = name();
-        let base_path = self.root.join(&base);
-        create_image(&base_path, state.size, None)?;
-        reservation.track(&File::open(&base_path)?)?;
-        let target = open_image(&base_path, false, 0)?;
-        target.qcow2_prep_io().await?;
-        let mut buf = vec![0; 65536];
-        let mut offset = 0;
-        while offset < state.size {
-            let len = (state.size - offset).min(buf.len() as u64) as usize;
-            if source.read_at(&mut buf[..len], offset).await? != len {
-                return Err(error("short compaction source read"));
-            }
-            reservation.check()?;
-            if buf[..len].iter().any(|b| *b != 0) {
-                target.write_at(&buf[..len], offset).await?;
-            }
-            offset += len as u64;
-        }
-        target.flush_meta().await?;
-        File::open(&base_path)?.sync_all()?;
-        drop(target);
-        let target = open_image(&base_path, true, 0)?;
-        target.qcow2_prep_io().await?;
-        let mut check = vec![0; 65536];
-        offset = 0;
-        while offset < state.size {
-            let len = (state.size - offset).min(buf.len() as u64) as usize;
-            if source.read_at(&mut buf[..len], offset).await? != len
-                || target.read_at(&mut check[..len], offset).await? != len
-                || buf[..len] != check[..len]
-            {
-                return Err(error("compaction verification failed"));
-            }
-            offset += len as u64;
-        }
-        drop(target);
-        let active = name();
-        create_image(&self.root.join(&active), state.size, Some(&base))?;
-        state.generation = state
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| error("generation overflow"))?;
-        state.checkpoint_seq = state
-            .checkpoint_seq
-            .checked_add(1)
-            .ok_or_else(|| error("checkpoint sequence overflow"))?;
-        state.layers = vec![Layer {
-            name: base,
-            sha256: hash(&base_path)?,
-        }];
-        state.active = Some(active);
-        Ok(state)
+        compact_state(&self.root, self.state()?, &|| Ok(())).await
     }
     // Retain only immutable recovery points; never archive an active writable file as a snapshot.
     pub(crate) fn archive(&self) -> Result<()> {
@@ -643,4 +664,342 @@ pub async fn demo(root: &Path) -> Result<serde_json::Value> {
         serde_json::to_vec_pretty(&report)?,
     )?;
     Ok(report)
+}
+
+// Images created by this engine use standard 64 KiB clusters and standard L2 entries.
+fn allocated_clusters(path: &Path) -> Result<std::collections::BTreeSet<u64>> {
+    allocated_clusters_guarded(path, &|| Ok(()))
+}
+fn allocated_clusters_guarded(
+    path: &Path,
+    gate: &dyn Fn() -> Result<()>,
+) -> Result<std::collections::BTreeSet<u64>> {
+    gate()?;
+    let mut file = File::open(path)?;
+    let mut header = [0; 65536];
+    file.read_exact(&mut header)?;
+    Qcow2Header::from_buf(&header)?;
+    if u32::from_be_bytes(header[20..24].try_into()?) != 16 {
+        return Err(error("unsupported cluster size"));
+    }
+    let size = u64::from_be_bytes(header[24..32].try_into()?);
+    let count = u32::from_be_bytes(header[36..40].try_into()?);
+    let table = u64::from_be_bytes(header[40..48].try_into()?);
+    let mut allocated = std::collections::BTreeSet::new();
+    for i in 0..count as u64 {
+        gate()?;
+        file.seek(SeekFrom::Start(table + i * 8))?;
+        let mut entry = [0; 8];
+        file.read_exact(&mut entry)?;
+        let l2 = u64::from_be_bytes(entry) & 0x00ff_ffff_ffff_fe00;
+        if l2 == 0 {
+            continue;
+        }
+        file.seek(SeekFrom::Start(l2))?;
+        let mut entries = vec![0; 65536];
+        file.read_exact(&mut entries)?;
+        for (j, entry) in entries.chunks_exact(8).enumerate() {
+            let offset = (i * 8192 + j as u64) * 65536;
+            if offset < size && u64::from_be_bytes(entry.try_into()?) != 0 {
+                allocated.insert(offset);
+            }
+        }
+    }
+    Ok(allocated)
+}
+
+/// Build an unpublished baseline from a stable chain, checking authority before each I/O batch.
+pub(crate) async fn compact_state(
+    root: &Path,
+    mut state: State,
+    gate: &dyn Fn() -> Result<()>,
+) -> Result<State> {
+    gate()?;
+
+    state.checkpoint_created_at = crate::metrics::now();
+    let reservation = capacity::Reservation::acquire(
+        root,
+        state
+            .size
+            .checked_add(state.size / 8)
+            .ok_or_else(|| error("compaction space overflow"))?,
+    )?;
+    let source_path = root.join(
+        state
+            .active
+            .as_ref()
+            .or_else(|| state.layers.last().map(|l| &l.name))
+            .ok_or_else(|| error("empty chain"))?,
+    );
+    gate()?;
+    let source = open_image(&source_path, true, 0)?;
+    gate()?;
+    source.qcow2_prep_io().await?;
+    let base = name();
+    let base_path = root.join(&base);
+    create_image_guarded(&base_path, state.size, None, gate)?;
+    reservation.track(&File::open(&base_path)?)?;
+    gate()?;
+    let target = open_image(&base_path, false, 0)?;
+    gate()?;
+    target.qcow2_prep_io().await?;
+    let mut buf = vec![0; 65536];
+    let mut allocated = std::collections::BTreeSet::new();
+    for layer in &state.layers {
+        allocated.extend(allocated_clusters_guarded(&root.join(&layer.name), gate)?);
+    }
+    allocated.extend(allocated_clusters_guarded(&source_path, gate)?);
+    for &offset in &allocated {
+        gate()?;
+        let len = (state.size - offset).min(buf.len() as u64) as usize;
+        if source.read_at(&mut buf[..len], offset).await? != len {
+            return Err(error("short compaction source read"));
+        }
+        reservation.check()?;
+        if buf[..len].iter().any(|b| *b != 0) {
+            gate()?;
+            target.write_at(&buf[..len], offset).await?;
+        }
+    }
+    gate()?;
+    target.flush_meta().await?;
+    gate()?;
+    File::open(&base_path)?.sync_all()?;
+    drop(target);
+    gate()?;
+    let target = open_image(&base_path, true, 0)?;
+    gate()?;
+    target.qcow2_prep_io().await?;
+    let mut check = vec![0; 65536];
+    if !allocated_clusters_guarded(&base_path, gate)?.is_subset(&allocated) {
+        return Err(error("compaction allocated unexpected clusters"));
+    }
+    for &offset in &allocated {
+        gate()?;
+        let len = (state.size - offset).min(buf.len() as u64) as usize;
+        if source.read_at(&mut buf[..len], offset).await? != len {
+            return Err(error("short compaction verification read"));
+        }
+        gate()?;
+        if target.read_at(&mut check[..len], offset).await? != len || buf[..len] != check[..len] {
+            return Err(error("compaction verification failed"));
+        }
+    }
+    drop(target);
+    gate()?;
+    let active = name();
+    create_image_guarded(&root.join(&active), state.size, Some(&base), gate)?;
+    state.generation = state
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| error("generation overflow"))?;
+    state.checkpoint_seq = state
+        .checkpoint_seq
+        .checked_add(1)
+        .ok_or_else(|| error("checkpoint sequence overflow"))?;
+    state.layers = vec![Layer {
+        name: base,
+        sha256: hash_guarded(&base_path, gate)?,
+    }];
+    state.active = Some(active);
+    Ok(state)
+}
+
+#[cfg(test)]
+mod online_merge_tests {
+    use super::*;
+    #[tokio::test]
+    #[ignore = "manual dense versus sparse scan benchmark"]
+    async fn dense_reference_benchmark() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("v");
+        let v = Volume::init(&root, 20 << 30)?;
+        v.write(0, &[55; 512]).await?;
+        v.snapshot()?;
+        let mut state = v.state()?;
+        state.active = None;
+        let source = open_image(&root.join(&state.layers[0].name), true, 0)?;
+        source.qcow2_prep_io().await?;
+        let start = std::time::Instant::now();
+        let mut buf = vec![0; 65536];
+        for _ in 0..2 {
+            for offset in (0..state.size).step_by(65536) {
+                source.read_at(&mut buf, offset).await?;
+            }
+        }
+        let dense = start.elapsed();
+        let start = std::time::Instant::now();
+        compact_state(&root, state, &|| Ok(())).await?;
+        eprintln!(
+            "20GiB / one allocated cluster: dense source scan twice={dense:?}; sparse complete build+verify+hash={:?}; source read calls 655360 -> 2",
+            start.elapsed()
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn expired_background_authority_never_publishes_or_changes_live_active() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("v");
+        let v = Volume::init(&root, 8 << 20)?;
+        v.write(0, &[1; 65536]).await?;
+        v.snapshot()?;
+        let before = fs::read(root.join("state.json"))?;
+        let state = v.state()?;
+        let live = fs::read(v.active(&state)?)?;
+        let mut sealed = state;
+        sealed.active = None;
+        let calls = std::cell::Cell::new(0);
+        let gate = || -> Result<()> {
+            calls.set(calls.get() + 1);
+            if calls.get() > 1 {
+                return Err(error("writer lease expired"));
+            }
+            Ok(())
+        };
+        assert!(compact_state(&root, sealed, &gate).await.is_err());
+        assert_eq!(before, fs::read(root.join("state.json"))?);
+        assert_eq!(live, fs::read(v.active(&v.state()?)?)?);
+        assert!(!root.join("rolling.intent.json").exists());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn live_io_continues_while_sealed_worker_is_pending() -> Result<()> {
+        use std::sync::{Arc, Barrier};
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("v");
+        let v = Volume::init(&root, 20 << 30)?;
+        v.write(0, &[17; 65536]).await?;
+        v.snapshot()?;
+        let mut sealed = v.state()?;
+        sealed.active = None;
+        let rendezvous = Arc::new(Barrier::new(2));
+        let signal = rendezvous.clone();
+        let worker_root = root.clone();
+        let worker = std::thread::spawn(move || {
+            let calls = std::cell::Cell::new(0);
+            let gate = || -> Result<()> {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    signal.wait();
+                    signal.wait();
+                }
+                Ok(())
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(compact_state(&worker_root, sealed, &gate))
+                .map_err(|e| e.to_string())
+        });
+        rendezvous.wait();
+        // The worker is paused immediately before reading the immutable source.
+        // Live active I/O must not depend on its completion or share its cache.
+        let start = std::time::Instant::now();
+        for i in 1..=8u64 {
+            v.write(i * 65536, &[i as u8; 512]).await?;
+            assert_eq!(v.read(i * 65536, 512).await?, vec![i as u8; 512]);
+        }
+        assert!(!worker.is_finished());
+        eprintln!(
+            "8 live overlay write/read pairs with sealed worker held: {:?}",
+            start.elapsed()
+        );
+        rendezvous.wait();
+        let base = worker.join().unwrap().map_err(io::Error::other)?;
+        let before = v.state()?;
+        let next = v.finish_online_compact(base, &|| Ok(()))?;
+        v.commit_rolling(before, next)?;
+        drop(v);
+        let v = Volume::open(&root)?;
+        for i in 1..=8u64 {
+            assert_eq!(v.read(i * 65536, 512).await?, vec![i as u8; 512]);
+        }
+        Ok(())
+    }
+    #[test]
+    fn switch_child() -> Result<()> {
+        let Ok(root) = std::env::var("LOCALREPLICA_SWITCH_ROOT") else {
+            return Ok(());
+        };
+        let v = Volume::open(Path::new(&root))?;
+        tokio::runtime::Builder::new_current_thread()
+            .build()?
+            .block_on(async {
+                let before = v.state()?;
+                let mut sealed = before.clone();
+                sealed.active = None;
+                let base = compact_state(Path::new(&root), sealed, &|| Ok(())).await?;
+                let next = v.finish_online_compact(base, &|| Ok(()))?;
+                v.commit_rolling(before, next)?;
+                Ok(())
+            })
+    }
+    #[test]
+    fn switch_crashes_keep_live_delta_recoverable() -> Result<()> {
+        for point in [
+            "online:delta-copied",
+            "online:delta-rebased",
+            "rolling.intent.json:file",
+            "rolling.intent.json:rename",
+            "rolling.intent.json:directory",
+            "rolling:state",
+            "internal-rolling.json:rename",
+            "rolling:pin",
+        ] {
+            let t = tempfile::tempdir()?;
+            let root = t.path().join("v");
+            let v = Volume::init(&root, 8 << 20)?;
+            let rt = tokio::runtime::Builder::new_current_thread().build()?;
+            rt.block_on(v.write(0, &[81; 512]))?;
+            v.snapshot()?;
+            rt.block_on(v.write(65536, &[82; 512]))?;
+            drop(v);
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "engine::volume::online_merge_tests::switch_child",
+                ])
+                .env("LOCALREPLICA_SWITCH_ROOT", &root)
+                .env("LOCALREPLICA_TEST_CRASH", point)
+                .output()?
+                .status;
+            assert_eq!(status.code(), Some(93), "{point}");
+            let v = Volume::open(&root)?;
+            assert_eq!(rt.block_on(v.read(0, 512))?, vec![81; 512]);
+            assert_eq!(rt.block_on(v.read(65536, 512))?, vec![82; 512]);
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn sealed_merge_preserves_concurrent_delta_and_original_header() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("v");
+        let v = Volume::init(&root, 20 << 30)?;
+        v.write(0, &[71; 512]).await?;
+        v.snapshot()?;
+        let before = v.state()?;
+        let original = fs::read(v.active(&before)?)?;
+        let mut sealed = before.clone();
+        sealed.active = None;
+        let start = std::time::Instant::now();
+        let base = compact_state(&root, sealed, &|| Ok(())).await?;
+        eprintln!("20GiB sparse sealed merge {:?}", start.elapsed());
+        v.write(65536, &[0; 512]).await?;
+        v.write(131072, &[72; 512]).await?;
+        let live = fs::read(v.active(&before)?)?;
+        let next = v.finish_online_compact(base, &|| Ok(()))?;
+        assert_eq!(fs::read(v.active(&before)?)?, live);
+        assert_eq!(&live[..4096], &original[..4096]);
+        assert_eq!(
+            fs::read(root.join("state.json"))?,
+            serde_json::to_vec_pretty(&before)?
+        );
+        v.commit_rolling(before, next)?;
+        drop(v);
+        let v = Volume::open(&root)?;
+        assert_eq!(v.read(0, 512).await?, vec![71; 512]);
+        assert_eq!(v.read(65536, 512).await?, vec![0; 512]);
+        assert_eq!(v.read(131072, 512).await?, vec![72; 512]);
+        Ok(())
+    }
 }

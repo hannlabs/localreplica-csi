@@ -250,7 +250,7 @@ pub fn replicate_many(
         let volume = crate::Volume::open(root)?;
         tokio::runtime::Builder::new_current_thread()
             .build()?
-            .block_on(volume.rolling_begin(8))?;
+            .block_on(volume.rolling_begin(32))?;
         Some(volume)
     };
     let pending = std::sync::Mutex::new(policies.iter().collect::<Vec<_>>());

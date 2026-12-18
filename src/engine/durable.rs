@@ -50,6 +50,14 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 pub(crate) fn validate(root: &Path, state: &State) -> Result<()> {
+    validate_with(root, state, true)
+}
+// Only same-operation callers that have verified all new layers and hold the
+// volume lock may reuse their checksums. Recovery never trusts this shortcut.
+pub(crate) fn validate_preverified(root: &Path, state: &State) -> Result<()> {
+    validate_with(root, state, false)
+}
+fn validate_with(root: &Path, state: &State, checksums: bool) -> Result<()> {
     crate::capacity::validate(state.size)?;
     if state.volume_id.is_empty() || state.layers.len() > 63 {
         return Err(error("invalid commit identity or chain"));
@@ -57,7 +65,7 @@ pub(crate) fn validate(root: &Path, state: &State) -> Result<()> {
     for layer in &state.layers {
         if !crate::valid_name(&layer.name)
             || !fs::symlink_metadata(root.join(&layer.name))?.is_file()
-            || crate::hash(&root.join(&layer.name))? != layer.sha256
+            || (checksums && crate::hash(&root.join(&layer.name))? != layer.sha256)
         {
             return Err(error("unverified commit checkpoint"));
         }
@@ -90,12 +98,17 @@ pub(crate) fn validate(root: &Path, state: &State) -> Result<()> {
         if len < 32 || u64::from_be_bytes(header[24..32].try_into()?) != state.size {
             return Err(error("committed image capacity mismatch"));
         }
-        image.sync_all()?;
+        if checksums {
+            image.sync_all()?;
+        }
         parent = Some(name);
     }
     Ok(())
 }
 pub(crate) fn recover(root: &Path) -> Result<()> {
+    recover_with(root, true)
+}
+fn recover_with(root: &Path, checksums: bool) -> Result<()> {
     let path = root.join("state.commit.json");
     if !path.exists() {
         return Ok(());
@@ -116,7 +129,7 @@ pub(crate) fn recover(root: &Path) -> Result<()> {
     if current.as_deref() != Some(after.as_slice()) && current != commit.before {
         return Err(error("state changed outside pending transaction"));
     }
-    validate(root, &commit.after)?;
+    validate_with(root, &commit.after, checksums)?;
     replace(&root.join("state.json"), &after)?;
     fs::remove_file(path)?;
     File::open(root)?.sync_all()?;
@@ -124,11 +137,20 @@ pub(crate) fn recover(root: &Path) -> Result<()> {
     Ok(())
 }
 pub(crate) fn publish(root: &Path, state: &State) -> Result<()> {
+    publish_with(root, state, true)
+}
+/// Caller holds the exclusive lock and has verified new immutable layers in this
+/// operation; unchanged layers derive from the previously published manifest.
+/// No proof is persisted: crash recovery always revalidates image checksums.
+pub(crate) fn publish_preverified(root: &Path, state: &State) -> Result<()> {
+    publish_with(root, state, false)
+}
+fn publish_with(root: &Path, state: &State, checksums: bool) -> Result<()> {
     if root.join("state.commit.json").exists() {
         return Err(error("pending commit must be recovered before mutation"));
     }
     // All referenced image files and directory entries must precede journal publication.
-    validate(root, state)?;
+    validate_with(root, state, checksums)?;
     File::open(root)?.sync_all()?;
     boundary("state:images");
     let before = match fs::read(root.join("state.json")) {
@@ -145,7 +167,7 @@ pub(crate) fn publish(root: &Path, state: &State) -> Result<()> {
         &root.join("state.commit.json"),
         &serde_json::to_vec(&commit)?,
     )?;
-    recover(root)
+    recover_with(root, checksums)
 }
 
 #[cfg(test)]

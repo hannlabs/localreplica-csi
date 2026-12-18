@@ -23,8 +23,15 @@ impl Volume {
             return Err(error("transfer identity/epoch mismatch"));
         }
         for layer in &state.layers {
+            // Published immutable layers are already verified. A pin referencing
+            // any other layer must still prove its checksum before being reused.
+            let published = current
+                .layers
+                .iter()
+                .any(|known| known.name == layer.name && known.sha256 == layer.sha256);
             if !crate::valid_name(&layer.name)
-                || crate::hash(&self.root.join(&layer.name))? != layer.sha256
+                || !fs::symlink_metadata(self.root.join(&layer.name))?.is_file()
+                || (!published && crate::hash(&self.root.join(&layer.name))? != layer.sha256)
             {
                 return Err(error("transfer checkpoint corrupted"));
             }
@@ -34,13 +41,13 @@ impl Volume {
     /// Coalesce repeated requests. Only the first request seals a new active layer.
     pub async fn rolling_begin(&self, max_files: usize) -> Result<State> {
         self.ensure_mutable()?;
-        if let Some(state) = self.transfer_state()? {
-            return Ok(state);
-        }
         if !(5..=64).contains(&max_files) {
             return Err(error(
                 "max-files must be 5..=64, including compaction temporary layers",
             ));
+        }
+        if let Some(state) = self.transfer_state()? {
+            return Ok(state);
         }
         // history/ contains only engine-created internal recovery roots. Explicit user pins survive.
         self.expire_history()?;
@@ -58,13 +65,20 @@ impl Volume {
                 "mirror file budget exhausted by retained references; writes may continue",
             ));
         }
-        if self.state()?.layers.len() >= 2 {
-            self.compact().await?;
-            self.expire_history()?;
-            self.gc(true)?;
-        }
         let before = self.state()?;
-        let next = self.prepare_snapshot()?;
+        let compact = before.layers.len() >= 2 && count + 4 > max_files;
+        let next = if !before.layers.is_empty() && self.active_is_clean()? {
+            before.clone()
+        } else if compact {
+            self.prepare_compact().await?
+        } else {
+            self.prepare_snapshot()?
+        };
+        self.commit_rolling(before, next)
+    }
+    // Prepared new layers have just been hashed by snapshot/compact (or the
+    // online delta copy); unchanged layers are from the published state.
+    pub(crate) fn commit_rolling(&self, before: State, next: State) -> Result<State> {
         let mut checkpoint = next.clone();
         checkpoint.active = None;
         let intent = RollingIntent {
@@ -76,8 +90,27 @@ impl Volume {
             &self.root.join("rolling.intent.json"),
             &serde_json::to_vec(&intent)?,
         )?;
-        recover(&self.root)?;
+        recover_with(&self.root, false)?;
+        self.expire_history()?;
+        self.gc(true)?;
         Ok(checkpoint)
+    }
+    pub(crate) fn rolling_needs_compact(&self, max_files: usize) -> Result<bool> {
+        if self.root.join("pins/internal-rolling.json").exists() {
+            return Ok(false);
+        }
+        self.expire_history()?;
+        self.gc(true)?;
+        let mut count = 0;
+        for entry in fs::read_dir(&self.root)? {
+            if entry?.file_name().to_str().is_some_and(crate::valid_name) {
+                count += 1;
+            }
+        }
+        if count + 3 > max_files {
+            return Err(error("mirror file budget exhausted"));
+        }
+        Ok(self.state()?.layers.len() >= 2 && count + 4 > max_files && !self.active_is_clean()?)
     }
     /// Publish only the pinned checkpoint, never whatever newer state happens to exist.
     /// Receiver save+fsync must succeed before sender releases its persistent reference.
@@ -140,6 +173,9 @@ struct RollingIntent {
     pin: State,
 }
 pub(crate) fn recover(root: &Path) -> Result<()> {
+    recover_with(root, true)
+}
+fn recover_with(root: &Path, checksums: bool) -> Result<()> {
     let path = root.join("rolling.intent.json");
     if !path.exists() {
         return Ok(());
@@ -157,12 +193,23 @@ pub(crate) fn recover(root: &Path) -> Result<()> {
     if !same(&expected, &intent.pin)? {
         return Err(error("rolling pin does not match prepared state"));
     }
-    if same(&current, &intent.before)? {
-        crate::durable::publish(root, &intent.next)?;
-    } else if !same(&current, &intent.next)? {
-        return Err(error("rolling intent conflicts with current state"));
+    // A clean overlay re-pins exactly the already published state. In that
+    // case only the transfer pin needs a durable write, not state.json.
+    if !same(&current, &intent.next)? {
+        if !same(&current, &intent.before)? {
+            return Err(error("rolling intent conflicts with current state"));
+        }
+        if checksums {
+            crate::durable::publish(root, &intent.next)?;
+        } else {
+            crate::durable::publish_preverified(root, &intent.next)?;
+        }
     }
-    crate::durable::validate(root, &intent.next)?;
+    if checksums {
+        crate::durable::validate(root, &intent.next)?;
+    } else {
+        crate::durable::validate_preverified(root, &intent.next)?;
+    }
     crate::durable::boundary("rolling:state");
     let pins = root.join("pins");
     if let Ok(meta) = fs::symlink_metadata(&pins)

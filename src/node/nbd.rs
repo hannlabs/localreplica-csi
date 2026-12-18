@@ -19,6 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+type MergeWorker = std::thread::JoinHandle<std::result::Result<crate::State, String>>;
 const MAX: usize = 32 * 1024 * 1024;
 /// Kernel NBD request timeout (`NBD_SET_TIMEOUT`). The default lease-suspension
 /// window must stay strictly below this value so an exporter self-fences before
@@ -158,6 +159,7 @@ async fn serve_with_lease(
     disk.qcow2_prep_io().await.map_err(failure)?;
     let mut file = File::open(path)?;
     let control = crate::control::Listener::bind(&volume.root).map_err(failure)?;
+    let mut rolling_job: Option<(UnixStream, crate::metrics::Operation, MergeWorker)> = None;
     let result = async {
         loop {
             // Do not read new NBD requests or accept mutating control commands
@@ -170,6 +172,35 @@ async fn serve_with_lease(
                 Some(socket.as_raw_fd()),
             )
             .await?;
+            if rolling_job.as_ref().is_some_and(|(_, _, job)| job.is_finished()) {
+                let (mut client, mut maintenance, job) = rolling_job.take().unwrap();
+                match job.join().map_err(|_| failure("compaction worker panic"))? {
+                    Err(message) => { let _ = client.write_all(serde_json::json!({"error":message}).to_string().as_bytes()); }
+                    Ok(base) => {
+                        disk.flush_meta().await.map_err(failure)?;
+                        file.sync_all()?;
+                        if lease.as_ref().is_some_and(|l| !l.valid()) {
+                            backend_failed = true;
+                            return Err(failure("writer lease expired during compaction switch flush"));
+                        }
+                        wait_for_lease(lease.as_deref(), stop.as_deref(), guard, &mut suspended_since, Some(socket.as_raw_fd())).await?;
+                        let before = volume.state().map_err(failure)?;
+                        let next = volume.finish_online_compact(base, &|| {
+                            if lease.as_ref().is_some_and(|l| !l.valid()) { return Err(error("writer lease expired during overlay copy")); }
+                            Ok(())
+                        }).map_err(failure)?;
+                        if lease.as_ref().is_some_and(|l| !l.valid()) { return Err(failure("writer lease expired before compaction commit")); }
+                        let checkpoint = volume.commit_rolling(before, next).map_err(failure)?;
+                        if lease.as_ref().is_some_and(|l| !l.valid()) { return Err(failure("writer lease expired during compaction commit")); }
+                        let path = volume.active(&volume.state().map_err(failure)?).map_err(failure)?;
+                        disk = open_image(&path, false, 0).map_err(failure)?;
+                        disk.qcow2_prep_io().await.map_err(failure)?;
+                        file = File::open(path)?;
+                        maintenance.finish(true);
+                        let _ = client.write_all(serde_json::json!({"status":"transfer-pinned","checkpoint":checkpoint}).to_string().as_bytes());
+                    }
+                }
+            }
             // Serialize control requests with block I/O. No request is in flight here.
             let mut fds = [
                 libc::pollfd {
@@ -184,7 +215,7 @@ async fn serve_with_lease(
                 },
             ];
             // SAFETY: valid initialized array of two pollfd entries, borrowed for this call.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, if lease.is_some() { 100 } else { -1 }) };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, if lease.is_some() || rolling_job.is_some() { 100 } else { -1 }) };
             if rc < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == io::ErrorKind::Interrupted {
@@ -252,6 +283,10 @@ async fn serve_with_lease(
                     let _ = client.write_all(reply.to_string().as_bytes());
                     continue;
                 }
+                if rolling_job.is_some() {
+                    let _ = client.write_all(b"{\"error\":\"compaction in progress; retry\"}");
+                    continue;
+                }
                 if command != *b"S" && command != *b"C" && command != *b"B" {
                     let _ = client.write_all(b"{\"error\":\"unknown command\"}");
                     continue;
@@ -288,7 +323,33 @@ async fn serve_with_lease(
                         Some(socket.as_raw_fd()),
                     )
                     .await?;
-                    let checkpoint=volume.rolling_begin(8).await.map_err(failure)?;
+                    let needs_compact = match volume.rolling_needs_compact(32) {
+                        Ok(needed) => needed,
+                        Err(e) => {
+                            let _ = client.write_all(serde_json::json!({"error":e.to_string()}).to_string().as_bytes());
+                            continue;
+                        }
+                    };
+                    if needs_compact {
+                        let mut sealed = volume.state().map_err(failure)?;
+                        sealed.active = None;
+                        let root = volume.root.clone();
+                        let authority = lease.clone();
+                        let stop_worker = stop.clone();
+                        rolling_job = Some((client, maintenance, std::thread::spawn(move || {
+                            let gate = || -> crate::Result<()> {
+                                if authority.as_ref().is_some_and(|l| !l.valid()) || stop_worker.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
+                                    return Err(error("compaction authority expired"));
+                                }
+                                Ok(())
+                            };
+                            tokio::runtime::Builder::new_current_thread().build().map_err(|e| e.to_string())?
+                                .block_on(crate::engine::volume::compact_state(&root, sealed, &gate)).map_err(|e| e.to_string())
+                        })));
+                        continue;
+                    }
+                    let previous_active=volume.state().map_err(failure)?.active;
+                    let checkpoint=volume.rolling_begin(32).await.map_err(failure)?;
                     if lease.as_ref().is_some_and(|l| !l.valid()) {
                         backend_failed = true;
                         return Err(failure(
@@ -296,8 +357,10 @@ async fn serve_with_lease(
                         ));
                     }
                     let current=volume.state().map_err(failure)?;let path=volume.active(&current).map_err(failure)?;
-                    let candidate=open_image(&path,false,0).map_err(failure)?;candidate.qcow2_prep_io().await.map_err(failure)?;
-                    disk=candidate;file=File::open(path)?;
+                    if current.active != previous_active {
+                        let candidate=open_image(&path,false,0).map_err(failure)?;candidate.qcow2_prep_io().await.map_err(failure)?;
+                        disk=candidate;file=File::open(path)?;
+                    }
                     maintenance.finish(true);
                     let _=client.write_all(serde_json::json!({"status":"transfer-pinned","checkpoint":checkpoint}).to_string().as_bytes());
                     continue;
@@ -483,6 +546,10 @@ async fn serve_with_lease(
         }
     }
     .await;
+    // A worker must never outlive the volume lock or race a reopened exporter/GC.
+    if let Some((_, _, job)) = rolling_job.take() {
+        let _ = job.join();
+    }
     if lease.as_ref().is_some_and(|l| !l.valid()) {
         backend_failed = true;
     }

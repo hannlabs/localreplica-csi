@@ -39,13 +39,22 @@ fn transfer(a: &Path, b: &Path, id: &str, limit: usize, corrupt: bool) -> (Resul
     let (tx, mut rx) = UnixStream::pair().unwrap();
     let b = b.to_owned();
     let id = id.to_owned();
-    let receive = thread::spawn(move || transport::receive(&b, &id, &mut rx).is_ok());
+    let receive = thread::spawn(move || match transport::receive(&b, &id, &mut rx) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("receiver: {e}");
+            false
+        }
+    });
     let mut tx = Cut {
         socket: tx,
         left: limit,
         corrupt,
     };
     let sent = transport::send(a, &mut tx);
+    if let Err(e) = &sent {
+        eprintln!("sender: {e}");
+    }
     drop(tx);
     (sent, receive.join().unwrap())
 }

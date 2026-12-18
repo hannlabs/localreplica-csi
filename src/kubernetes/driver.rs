@@ -490,6 +490,7 @@ impl Driver {
                                     && runtime.jobs.len() < 2
                                 {
                                     let job = id.clone();
+                                    let idle_volume = volume.clone();
                                     let due = self
                                         .local(move |a| {
                                             let Some(root) = a
@@ -498,6 +499,9 @@ impl Driver {
                                             else {
                                                 return Ok(None);
                                             };
+                                            if idle_replicas_synced(&root, &idle_volume) {
+                                                return Ok(None);
+                                            }
                                             a.store
                                                 .start_replication(
                                                     &job,
@@ -704,5 +708,86 @@ pub fn capability(c: &crate::csi::VolumeCapability) -> Result<(), Status> {
         _ => Err(Status::invalid_argument(
             "only ext4 without custom mount flags or mount group is supported",
         )),
+    }
+}
+
+fn idle_replicas_synced(
+    root: &std::path::Path,
+    volume: &super::cluster::LocalReplicaVolume,
+) -> bool {
+    let Ok(Some(checkpoint)) = crate::Volume::idle_checkpoint(root) else {
+        return false;
+    };
+    volume.spec.followers().all(|follower| {
+        volume
+            .status
+            .as_ref()
+            .and_then(|s| s.replica_statuses.get(&follower.node_id))
+            .is_some_and(|s| {
+                s.phase == "Synced"
+                    && s.backend_volume_id == checkpoint.volume_id
+                    && s.writer_epoch == checkpoint.writer_epoch
+                    && s.checkpoint_seq == checkpoint.checkpoint_seq
+            })
+    })
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    #[tokio::test]
+    async fn idle_requires_all_followers_exact_and_no_pending_pin() -> crate::Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("v");
+        let v = crate::Volume::init(&root, 8 << 20)?;
+        let cp = v.snapshot()?;
+        let mut volume: super::super::cluster::LocalReplicaVolume = serde_json::from_value(
+            serde_json::json!({
+                "apiVersion":"storage.localreplica.hann.in/v1alpha1", "kind":"LocalReplicaVolume",
+                "metadata":{"name":"v"}, "spec":{"request_name":"v","size_bytes":8388608,"node_id":"a",
+                "replica":{"node_id":"b","address":"b","server_name":"b","primary_certificate_sha256":"","interval_seconds":30},
+                "additional_replicas":[{"node_id":"c","address":"c","server_name":"c","primary_certificate_sha256":"","interval_seconds":30}]}
+            }),
+        )?;
+        assert!(!idle_replicas_synced(&root, &volume));
+        let mut status = super::super::cluster::VolumeStatus::default();
+        for node in ["b", "c"] {
+            status.replica_statuses.insert(
+                node.into(),
+                super::super::cluster::ReplicaStatus {
+                    node_id: node.into(),
+                    phase: "Synced".into(),
+                    backend_volume_id: cp.volume_id.clone(),
+                    writer_epoch: cp.writer_epoch,
+                    checkpoint_seq: cp.checkpoint_seq,
+                    ..Default::default()
+                },
+            );
+        }
+        volume.status = Some(status);
+        assert!(idle_replicas_synced(&root, &volume));
+        for field in ["phase", "volume", "epoch", "sequence"] {
+            let mut stale = volume.clone();
+            let replica = stale
+                .status
+                .as_mut()
+                .unwrap()
+                .replica_statuses
+                .get_mut("c")
+                .unwrap();
+            match field {
+                "phase" => replica.phase = "Offline".into(),
+                "volume" => replica.backend_volume_id.clear(),
+                "epoch" => replica.writer_epoch += 1,
+                _ => replica.checkpoint_seq += 1,
+            }
+            assert!(!idle_replicas_synced(&root, &stale));
+        }
+        let cp = v.rolling_begin(32).await?;
+        assert!(!idle_replicas_synced(&root, &volume));
+        v.rolling_ack(&cp)?;
+        v.write(0, &[0; 512]).await?;
+        assert!(!idle_replicas_synced(&root, &volume));
+        Ok(())
     }
 }

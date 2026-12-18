@@ -492,3 +492,69 @@ async fn explicit_fence_and_stop_abort_suspended_exporter_immediately() -> Resul
     assert_eq!(std::fs::read(root2.join("io-health"))?, b"0");
     Ok(())
 }
+
+#[test]
+fn rolling_compaction_serves_io_while_merging_sealed_chain() -> Result<()> {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+    let t = tempfile::tempdir()?;
+    let probe = std::os::unix::net::UnixListener::bind(t.path().join("probe.sock"))?;
+    drop(probe);
+    let root = t.path().join("online");
+    let v = Volume::init(&root, 20 << 30)?;
+    let rt = tokio::runtime::Builder::new_current_thread().build()?;
+    // Fill enough immutable data to overlap the background work with client I/O.
+    rt.block_on(v.write(0, &vec![37; 4 << 20]))?;
+    for _ in 0..28 {
+        v.snapshot()?;
+    }
+    rt.block_on(v.write(32 << 20, &[42; 512]))?;
+    let (mut c, s) = UnixStream::pair()?;
+    c.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(localreplica_csi::nbd::serve(s, v))
+    });
+    for _ in 0..200 {
+        if root.join("control.sock").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let finished = Arc::new(AtomicBool::new(false));
+    let done = finished.clone();
+    let path = root.clone();
+    let rolling = std::thread::spawn(move || {
+        let result = localreplica_csi::control::rolling_begin(&path).map_err(|e| e.to_string());
+        done.store(true, Ordering::SeqCst);
+        result
+    });
+    let mut requests = 0;
+    let mut longest = Duration::ZERO;
+    while !finished.load(Ordering::SeqCst) {
+        let start = Instant::now();
+        assert_eq!(req(&mut c, 1, 40 << 20, 512, &[91; 512]).0, 0);
+        assert_eq!(req(&mut c, 0, 0, 512, &[]).1, vec![37; 512]);
+        longest = longest.max(start.elapsed());
+        requests += 1;
+    }
+    let result = rolling.join().unwrap().map_err(std::io::Error::other)?;
+    assert_eq!(result["checkpoint"]["layers"].as_array().unwrap().len(), 2);
+    assert!(requests > 1);
+    assert!(longest < Duration::from_secs(2), "I/O pause {longest:?}");
+    assert_eq!(req(&mut c, 0, 32 << 20, 512, &[]).1, vec![42; 512]);
+    assert_eq!(req(&mut c, 0, 40 << 20, 512, &[]).1, vec![91; 512]);
+    req(&mut c, 2, 0, 0, &[]);
+    server.join().unwrap()?;
+    let reopened = Volume::open(&root)?;
+    assert_eq!(rt.block_on(reopened.read(40 << 20, 512))?, vec![91; 512]);
+    eprintln!("background rolling: requests={requests}, longest={longest:?}");
+    Ok(())
+}
